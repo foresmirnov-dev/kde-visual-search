@@ -2,15 +2,36 @@
     "Categories": "Qt;KDE;X-KDE-settings-search;",
     "KPlugin": {
         "Description": "Configure local search across files, documents (OCR), photos, graphics, videos, and audio",
+        "Description[de]": "Lokale Suche in Dateien, Dokumenten (OCR), Fotos, Grafiken, Videos und Audio konfigurieren",
+        "Description[es]": "Configurar la búsqueda local en archivos, documentos (OCR), fotos, gráficos, vídeos y audio",
+        "Description[fr]": "Configurer la recherche locale dans les fichiers, documents (OCR), photos, graphiques, vidéos et audio",
+        "Description[it]": "Configura la ricerca locale in file, documenti (OCR), foto, grafica, video e audio",
+        "Description[ja]": "ファイル、文書（OCR）、写真、画像、動画、音声のローカル検索を設定します",
+        "Description[pl]": "Konfiguracja lokalnego wyszukiwania w plikach, dokumentach (OCR), zdjęciach, grafikach, wideo i audio",
+        "Description[pt_BR]": "Configurar a pesquisa local em arquivos, documentos (OCR), fotos, gráficos, vídeos e áudio",
+        "Description[ru]": "Настройка локального поиска по файлам, документам (OCR), фото, графике, видео и аудио",
+        "Description[uk]": "Налаштування локального пошуку за файлами, документами (OCR), фото, графікою, відео та аудіо",
+        "Description[zh_CN]": "配置跨文件、文档（OCR）、照片、图像、视频和音频的本地搜索",
         "FormFactors": [
             "desktop",
             "handset",
             "tablet"
         ],
         "Icon": "edit-find",
-        "Name": "Smart Search"
+        "Name": "Smart Search",
+        "Name[de]": "Intelligente Suche",
+        "Name[es]": "Búsqueda inteligente",
+        "Name[fr]": "Recherche intelligente",
+        "Name[it]": "Ricerca intelligente",
+        "Name[ja]": "スマート検索",
+        "Name[pl]": "Inteligentne wyszukiwanie",
+        "Name[pt_BR]": "Pesquisa inteligente",
+        "Name[ru]": "Умный поиск",
+        "Name[uk]": "Розумний пошук",
+        "Name[zh_CN]": "智能搜索"
     },
     "X-KDE-Keywords": "search,smart search,photo search,visual search,ocr,siglip,baloo,dolphin,krunner,ai,indexing,npu",
+    "X-KDE-Keywords[ru]": "поиск,умный поиск,поиск по фото,поиск по видео,поиск по речи,ocr,baloo,dolphin,krunner,индексация,npu",
     "X-KDE-System-Settings-Parent-Category": "search",
     "X-KDE-Weight": 55
 }

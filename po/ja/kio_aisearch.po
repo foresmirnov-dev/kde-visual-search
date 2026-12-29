@@ -1,0 +1,96 @@
+# Japanese translations for kio_aisearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kio_aisearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Japanese\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech with timestamp"
+msgid "Speech · %1"
+msgstr "音声 · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech"
+msgid "Matched in speech"
+msgstr "音声で一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched visually with timestamp"
+msgid "Frame · %1"
+msgstr "フレーム · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched"
+msgid "Matched in video"
+msgstr "動画で一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Photo · visual match"
+msgstr "写真 · 視覚一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Graphic · visual match"
+msgstr "画像 · 視覚一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Screenshot · visual match"
+msgstr "スクリーンショット · 視覚一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Document scan · visual match"
+msgstr "文書スキャン · 視覚一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched by image content"
+msgstr "画像内容で一致"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "スマート検索"
+
+#, kde-format
+msgctxt "@title"
+msgid "Search results for “%1”"
+msgstr "「%1」の検索結果"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched file name"
+msgstr "ファイル名で一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched document text"
+msgstr "文書本文で一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file content"
+msgstr "ファイル内容で一致"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file name"
+msgstr "ファイル名で一致"
+
+#, kde-format
+msgctxt "@info"
+msgid "Local Smart Search service is not running."
+msgstr "ローカルスマート検索サービスが実行されていません。"

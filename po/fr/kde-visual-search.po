@@ -1,0 +1,66 @@
+# French translations for kde-visual-search.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kde-visual-search 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: French\n"
+"Language: fr\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+#, kde-format
+msgctxt "@action"
+msgid "Open Containing Folder"
+msgstr "Ouvrir le dossier contenant"
+
+#, kde-format
+msgctxt "@title"
+msgid "Search Photos: “%1”"
+msgstr "Rechercher des photos : « %1 »"
+
+#, kde-format
+msgctxt "@title"
+msgid "Show all photo matches for \"%1\" in Dolphin"
+msgstr "Afficher toutes les photos correspondant à « %1 » dans Dolphin"
+
+#, kde-format
+msgctxt "@title"
+msgid "Visual Photo Search"
+msgstr "Recherche visuelle de photos"
+
+#, kde-format
+msgctxt "@info"
+msgid "Open matching images in Dolphin"
+msgstr "Ouvrir les images correspondantes dans Dolphin"
+
+#, kde-format
+msgctxt "@label"
+msgid "Photo"
+msgstr "Photo"
+
+#, kde-format
+msgctxt "@label"
+msgid "Infographic"
+msgstr "Graphique"
+
+#, kde-format
+msgctxt "@label"
+msgid "Screenshot"
+msgstr "Capture d’écran"
+
+#, kde-format
+msgctxt "@label"
+msgid "Document"
+msgstr "Document"
+
+#, kde-format
+msgctxt "@label"
+msgid "Image"
+msgstr "Image"

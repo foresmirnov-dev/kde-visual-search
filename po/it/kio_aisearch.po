@@ -1,0 +1,96 @@
+# Italian translations for kio_aisearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kio_aisearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Italian\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech with timestamp"
+msgid "Speech · %1"
+msgstr "Parlato · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech"
+msgid "Matched in speech"
+msgstr "Trovato nel parlato"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched visually with timestamp"
+msgid "Frame · %1"
+msgstr "Fotogramma · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched"
+msgid "Matched in video"
+msgstr "Trovato nel video"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Photo · visual match"
+msgstr "Foto · corrispondenza visiva"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Graphic · visual match"
+msgstr "Grafica · corrispondenza visiva"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Screenshot · visual match"
+msgstr "Schermata · corrispondenza visiva"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Document scan · visual match"
+msgstr "Scansione documento · corrispondenza visiva"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched by image content"
+msgstr "Corrispondenza per contenuto immagine"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "Ricerca intelligente"
+
+#, kde-format
+msgctxt "@title"
+msgid "Search results for “%1”"
+msgstr "Risultati di ricerca per «%1»"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched file name"
+msgstr "Corrispondenza nel nome del file"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched document text"
+msgstr "Trovato nel testo del documento"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file content"
+msgstr "Trovato nel contenuto del file"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file name"
+msgstr "Corrispondenza nel nome del file"
+
+#, kde-format
+msgctxt "@info"
+msgid "Local Smart Search service is not running."
+msgstr "Il servizio locale di Ricerca intelligente non è in esecuzione."

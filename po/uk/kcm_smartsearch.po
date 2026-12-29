@@ -1,0 +1,201 @@
+# Ukrainian translations for kcm_smartsearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kcm_smartsearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Ukrainian\n"
+"Language: uk\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);\n"
+
+#, kde-format
+msgctxt "@info"
+msgid "Idle · ready: %1"
+msgstr "Очікування · готово: %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Idle (worker unloaded)"
+msgstr "Очікування (воркер вивантажено)"
+
+#, kde-format
+msgctxt "@info breakdown of indexed visual/media items"
+msgid "Photos: %1 · Graphics: %2 · Videos: %3 · Audio: %4 · Screenshots: %5 · Document scans: %6"
+msgstr "Фото: %1 · Графіка: %2 · Відео: %3 · Аудіо: %4 · Знімки екрана: %5 · Скани документів: %6"
+
+#, kde-format
+msgctxt "@title:window"
+msgid "Exclude Folder from Search?"
+msgstr "Виключити теку з пошуку?"
+
+#, kde-format
+msgctxt "@info"
+msgid "Exclude “%1” from Smart Search and File Search? Its files will be removed from the search index."
+msgstr "Виключити «%1» з Розумного пошуку та Пошуку файлів? Її файли буде видалено з індексу."
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Resume Indexing"
+msgstr "Відновити індексацію"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Pause Indexing"
+msgstr "Призупинити індексацію"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Reindex"
+msgstr "Переіндексувати"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search background service (kde-visual-searchd) is not running."
+msgstr "Фонова служба Розумного пошуку (kde-visual-searchd) не запущена."
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Run scripts/download-models.sh to enable visual indexing."
+msgstr "Моделі Розумного пошуку ще не встановлено. Запустіть scripts/download-models.sh, щоб увімкнути візуальну індексацію."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused automatically on battery power (%1 images ready)."
+msgstr "Індексацію автоматично призупинено під час роботи від батареї (готово зображень: %1)."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused in Power Saver mode (%1 images ready)."
+msgstr "Індексацію призупинено в режимі енергозбереження (готово зображень: %1)."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused (%1 images ready)."
+msgstr "Індексацію призупинено (готово зображень: %1)."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing images locally in isolated worker: %1 ready, %2 remaining…"
+msgstr "Локальна індексація зображень в ізольованому процесі: готово %1, залишилось %2…"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Resume"
+msgstr "Відновити"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Pause"
+msgstr "Пауза"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Local Index Status"
+msgstr "Стан локального індексу"
+
+#, kde-format
+msgctxt "@label"
+msgid "Indexed Media:"
+msgstr "Проіндексовано медіа:"
+
+#, kde-format
+msgctxt "@info"
+msgid "%1 images · %2 videos · %3 audio (%4 on disk)"
+msgstr "%1 зображень · %2 відео · %3 аудіо (%4 на диску)"
+
+#, kde-format
+msgctxt "@label"
+msgid "Media Categories:"
+msgstr "Категорії медіа:"
+
+#, kde-format
+msgctxt "@label"
+msgid "Documents:"
+msgstr "Документи:"
+
+#, kde-format
+msgctxt "@info"
+msgid "PDF, office, text files and OCR scans are indexed via File Search (Baloo)"
+msgstr "PDF, офісні, текстові файли та OCR-скани індексуються через Пошук файлів (Baloo)"
+
+#, kde-format
+msgctxt "@label"
+msgid "Execution:"
+msgstr "Виконання:"
+
+#, kde-format
+msgctxt "@info"
+msgid "Isolated worker process (0 MB vision RAM when idle) · %1"
+msgstr "Ізольований воркер (0 МБ ОЗП у простої) · %1"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Behavior & Privacy"
+msgstr "Поведінка та приватність"
+
+#, kde-format
+msgctxt "@label"
+msgid "Text Recognition (OCR):"
+msgstr "Розпізнавання тексту (OCR):"
+
+#, kde-format
+msgctxt "@option:check"
+msgid "Recognize text inside images and scanned PDFs locally"
+msgstr "Розпізнавати текст на зображеннях і у сканах PDF локально"
+
+#, kde-format
+msgctxt "@label"
+msgid "Power & Privacy:"
+msgstr "Живлення та приватність:"
+
+#, kde-format
+msgctxt "@info"
+msgid "100% local (no network access). Automatically pauses on battery and in Power Saver mode."
+msgstr "100% локально (без доступу до мережі). Автоматично призупиняється від батареї та в режимі енергозбереження."
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Indexed Folders (Synced with File Search)"
+msgstr "Індексовані теки (синхронізовано з Пошуком файлів)"
+
+#, kde-format
+msgctxt "@label"
+msgid "Watched Roots:"
+msgstr "Відстежувані теки:"
+
+#, kde-format
+msgctxt "@info"
+msgid "Synced with File Search settings"
+msgstr "Синхронізовано з налаштуваннями Пошуку файлів"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Open File Search Settings"
+msgstr "Відкрити налаштування Пошуку файлів"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Largest Indexed Folders"
+msgstr "Найбільші проіндексовані теки"
+
+#, kde-format
+msgctxt "@info"
+msgid "%1 images"
+msgstr "%1 зображень"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Exclude"
+msgstr "Виключити"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Automatically skipped technical folders (%1)"
+msgstr "Автоматично пропущені технічні теки (%1)"

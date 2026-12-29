@@ -1,0 +1,201 @@
+# Brazilian Portuguese translations for kcm_smartsearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kcm_smartsearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Brazilian Portuguese\n"
+"Language: pt_BR\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n > 1);\n"
+
+#, kde-format
+msgctxt "@info"
+msgid "Idle · ready: %1"
+msgstr "Ocioso · pronto: %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Idle (worker unloaded)"
+msgstr "Ocioso (worker descarregado)"
+
+#, kde-format
+msgctxt "@info breakdown of indexed visual/media items"
+msgid "Photos: %1 · Graphics: %2 · Videos: %3 · Audio: %4 · Screenshots: %5 · Document scans: %6"
+msgstr "Fotos: %1 · Gráficos: %2 · Vídeos: %3 · Áudio: %4 · Capturas: %5 · Documentos digitalizados: %6"
+
+#, kde-format
+msgctxt "@title:window"
+msgid "Exclude Folder from Search?"
+msgstr "Excluir pasta da pesquisa?"
+
+#, kde-format
+msgctxt "@info"
+msgid "Exclude “%1” from Smart Search and File Search? Its files will be removed from the search index."
+msgstr "Excluir “%1” da Pesquisa inteligente e Pesquisa de arquivos? Os arquivos serão removidos do índice."
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Resume Indexing"
+msgstr "Retomar indexação"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Pause Indexing"
+msgstr "Pausar indexação"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Reindex"
+msgstr "Reindexar"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search background service (kde-visual-searchd) is not running."
+msgstr "O serviço em segundo plano da Pesquisa inteligente (kde-visual-searchd) não está em execução."
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Run scripts/download-models.sh to enable visual indexing."
+msgstr "Os modelos da Pesquisa inteligente ainda não estão instalados. Execute scripts/download-models.sh para ativar a indexação visual."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused automatically on battery power (%1 images ready)."
+msgstr "Indexação pausada automaticamente na bateria (%1 imagens prontas)."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused in Power Saver mode (%1 images ready)."
+msgstr "Indexação pausada no modo economia de energia (%1 imagens prontas)."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused (%1 images ready)."
+msgstr "Indexação pausada (%1 imagens prontas)."
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing images locally in isolated worker: %1 ready, %2 remaining…"
+msgstr "Indexando imagens localmente em processo isolado: %1 prontas, %2 restantes…"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Resume"
+msgstr "Retomar"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Pause"
+msgstr "Pausar"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Local Index Status"
+msgstr "Status do índice local"
+
+#, kde-format
+msgctxt "@label"
+msgid "Indexed Media:"
+msgstr "Mídias indexadas:"
+
+#, kde-format
+msgctxt "@info"
+msgid "%1 images · %2 videos · %3 audio (%4 on disk)"
+msgstr "%1 imagens · %2 vídeos · %3 áudio (%4 em disco)"
+
+#, kde-format
+msgctxt "@label"
+msgid "Media Categories:"
+msgstr "Categorias de mídia:"
+
+#, kde-format
+msgctxt "@label"
+msgid "Documents:"
+msgstr "Documentos:"
+
+#, kde-format
+msgctxt "@info"
+msgid "PDF, office, text files and OCR scans are indexed via File Search (Baloo)"
+msgstr "Arquivos PDF, de escritório, texto e digitalizações OCR são indexados pela Pesquisa de arquivos (Baloo)"
+
+#, kde-format
+msgctxt "@label"
+msgid "Execution:"
+msgstr "Execução:"
+
+#, kde-format
+msgctxt "@info"
+msgid "Isolated worker process (0 MB vision RAM when idle) · %1"
+msgstr "Processo isolado (0 MB de RAM em repouso) · %1"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Behavior & Privacy"
+msgstr "Comportamento e privacidade"
+
+#, kde-format
+msgctxt "@label"
+msgid "Text Recognition (OCR):"
+msgstr "Reconhecimento de texto (OCR):"
+
+#, kde-format
+msgctxt "@option:check"
+msgid "Recognize text inside images and scanned PDFs locally"
+msgstr "Reconhecer texto localmente em imagens e PDFs digitalizados"
+
+#, kde-format
+msgctxt "@label"
+msgid "Power & Privacy:"
+msgstr "Energia e privacidade:"
+
+#, kde-format
+msgctxt "@info"
+msgid "100% local (no network access). Automatically pauses on battery and in Power Saver mode."
+msgstr "100% local (sem acesso à rede). Pausa automaticamente na bateria e no modo economia de energia."
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Indexed Folders (Synced with File Search)"
+msgstr "Pastas indexadas (sincronizadas com Pesquisa de arquivos)"
+
+#, kde-format
+msgctxt "@label"
+msgid "Watched Roots:"
+msgstr "Pastas monitoradas:"
+
+#, kde-format
+msgctxt "@info"
+msgid "Synced with File Search settings"
+msgstr "Sincronizado com as configurações da Pesquisa de arquivos"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Open File Search Settings"
+msgstr "Abrir configurações da Pesquisa de arquivos"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Largest Indexed Folders"
+msgstr "Maiores pastas indexadas"
+
+#, kde-format
+msgctxt "@info"
+msgid "%1 images"
+msgstr "%1 imagens"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Exclude"
+msgstr "Excluir"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Automatically skipped technical folders (%1)"
+msgstr "Pastas técnicas ignoradas automaticamente (%1)"

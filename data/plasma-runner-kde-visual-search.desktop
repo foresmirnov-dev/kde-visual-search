@@ -2,13 +2,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 [Desktop Entry]
-Name=Visual & Media Search
-Name[ru]=Умный поиск фото, видео и аудио
+Name=Smart Search (Photos, Video & Audio)
+Name[de]=Intelligente Suche (Fotos, Videos & Audio)
+Name[es]=Búsqueda inteligente (fotos, vídeos y audio)
+Name[fr]=Recherche intelligente (photos, vidéos et audio)
+Name[it]=Ricerca intelligente (foto, video e audio)
+Name[ja]=スマート検索（写真・動画・音声）
+Name[pl]=Inteligentne wyszukiwanie (zdjęcia, wideo i audio)
+Name[pt_BR]=Pesquisa inteligente (fotos, vídeos e áudio)
+Name[ru]=Умный поиск (фото, видео и аудио)
+Name[uk]=Розумний пошук (фото, відео та аудіо)
+Name[zh_CN]=智能搜索（照片、视频与音频）
 Comment=Find local photos, graphics, video frames, and speech using SigLIP2, TinyASR, and libkde-inference
-Comment[ru]=Поиск локальных фото, картинок, кадров видео и речи (SigLIP2, TinyASR и libkde-inference)
+Comment[de]=Lokale Fotos, Grafiken, Videobilder und Sprache mit SigLIP2, TinyASR und libkde-inference finden
+Comment[es]=Buscar fotos, gráficos, fotogramas de vídeo y voz locales con SigLIP2, TinyASR y libkde-inference
+Comment[fr]=Rechercher des photos, graphiques, images vidéo et paroles locaux avec SigLIP2, TinyASR et libkde-inference
+Comment[it]=Trova foto, grafica, fotogrammi video e parlato locali con SigLIP2, TinyASR e libkde-inference
+Comment[ja]=SigLIP2、TinyASR、libkde-inference を用いてローカルの写真、画像、動画フレーム、音声を検索
+Comment[pl]=Wyszukiwanie lokalnych zdjęć, grafik, klatek wideo i mowy za pomocą SigLIP2, TinyASR i libkde-inference
+Comment[pt_BR]=Encontrar fotos, gráficos, quadros de vídeo e fala locais com SigLIP2, TinyASR e libkde-inference
+Comment[ru]=Локальный поиск по фото, графике, кадрам видео и речи (SigLIP2, TinyASR и libkde-inference)
+Comment[uk]=Локальний пошук за фото, графікою, кадрами відео та мовленням (SigLIP2, TinyASR та libkde-inference)
+Comment[zh_CN]=使用 SigLIP2、TinyASR 和 libkde-inference 本地搜索照片、图像、视频帧和语音
 X-KDE-ServiceTypes=Plasma/Runner
 Type=Service
-Icon=image-x-generic
+Icon=edit-find
 X-KDE-PluginInfo-Name=kde-visual-search
 X-KDE-PluginInfo-Version=0.1
 X-KDE-PluginInfo-License=GPL-3.0-or-later

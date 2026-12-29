@@ -1,0 +1,201 @@
+# Japanese translations for kcm_smartsearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kcm_smartsearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Japanese\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#, kde-format
+msgctxt "@info"
+msgid "Idle · ready: %1"
+msgstr "待機中 · 準備完了: %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Idle (worker unloaded)"
+msgstr "待機中（ワーカー解放済み）"
+
+#, kde-format
+msgctxt "@info breakdown of indexed visual/media items"
+msgid "Photos: %1 · Graphics: %2 · Videos: %3 · Audio: %4 · Screenshots: %5 · Document scans: %6"
+msgstr "写真: %1 · 画像: %2 · 動画: %3 · 音声: %4 · スクリーンショット: %5 · 文書スキャン: %6"
+
+#, kde-format
+msgctxt "@title:window"
+msgid "Exclude Folder from Search?"
+msgstr "フォルダを検索から除外しますか？"
+
+#, kde-format
+msgctxt "@info"
+msgid "Exclude “%1” from Smart Search and File Search? Its files will be removed from the search index."
+msgstr "「%1」をスマート検索およびファイル検索から除外しますか？このフォルダのファイルは検索インデックスから削除されます。"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Resume Indexing"
+msgstr "インデックス作成を再開"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Pause Indexing"
+msgstr "インデックス作成を一時停止"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Reindex"
+msgstr "再インデックス"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search background service (kde-visual-searchd) is not running."
+msgstr "スマート検索バックグラウンドサービス（kde-visual-searchd）が実行されていません。"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Run scripts/download-models.sh to enable visual indexing."
+msgstr "スマート検索モデルがまだインストールされていません。視覚インデックスを有効にするには scripts/download-models.sh を実行してください。"
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused automatically on battery power (%1 images ready)."
+msgstr "バッテリー駆動中はインデックス作成を自動一時停止しています（%1 枚の画像が準備完了）。"
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused in Power Saver mode (%1 images ready)."
+msgstr "省電力モードのためインデックス作成を一時停止しています（%1 枚の画像が準備完了）。"
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing is paused (%1 images ready)."
+msgstr "インデックス作成は一時停止中です（%1 枚の画像が準備完了）。"
+
+#, kde-format
+msgctxt "@info"
+msgid "Indexing images locally in isolated worker: %1 ready, %2 remaining…"
+msgstr "分離ワーカーで画像をローカルインデックス中: %1 完了、残り %2…"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Resume"
+msgstr "再開"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Pause"
+msgstr "一時停止"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Local Index Status"
+msgstr "ローカルインデックスの状態"
+
+#, kde-format
+msgctxt "@label"
+msgid "Indexed Media:"
+msgstr "インデックス済みメディア:"
+
+#, kde-format
+msgctxt "@info"
+msgid "%1 images · %2 videos · %3 audio (%4 on disk)"
+msgstr "画像 %1 · 動画 %2 · 音声 %3（ディスク使用量 %4）"
+
+#, kde-format
+msgctxt "@label"
+msgid "Media Categories:"
+msgstr "メディアカテゴリ:"
+
+#, kde-format
+msgctxt "@label"
+msgid "Documents:"
+msgstr "文書:"
+
+#, kde-format
+msgctxt "@info"
+msgid "PDF, office, text files and OCR scans are indexed via File Search (Baloo)"
+msgstr "PDF、オフィス文書、テキストファイル、OCR スキャンはファイル検索（Baloo）でインデックスされます"
+
+#, kde-format
+msgctxt "@label"
+msgid "Execution:"
+msgstr "実行方式:"
+
+#, kde-format
+msgctxt "@info"
+msgid "Isolated worker process (0 MB vision RAM when idle) · %1"
+msgstr "分離ワーカープロセス（待機時 RAM 0 MB）· %1"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Behavior & Privacy"
+msgstr "動作とプライバシー"
+
+#, kde-format
+msgctxt "@label"
+msgid "Text Recognition (OCR):"
+msgstr "文字認識（OCR）:"
+
+#, kde-format
+msgctxt "@option:check"
+msgid "Recognize text inside images and scanned PDFs locally"
+msgstr "画像やスキャン PDF 内の文字をローカルで認識する"
+
+#, kde-format
+msgctxt "@label"
+msgid "Power & Privacy:"
+msgstr "電源とプライバシー:"
+
+#, kde-format
+msgctxt "@info"
+msgid "100% local (no network access). Automatically pauses on battery and in Power Saver mode."
+msgstr "100% ローカル動作（ネットワーク通信なし）。バッテリー駆動時および省電力モード時は自動一時停止します。"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Indexed Folders (Synced with File Search)"
+msgstr "インデックス対象フォルダ（ファイル検索と同期）"
+
+#, kde-format
+msgctxt "@label"
+msgid "Watched Roots:"
+msgstr "監視ルートフォルダ:"
+
+#, kde-format
+msgctxt "@info"
+msgid "Synced with File Search settings"
+msgstr "ファイル検索の設定と同期されています"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Open File Search Settings"
+msgstr "ファイル検索設定を開く"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Largest Indexed Folders"
+msgstr "サイズが大きいインデックス済みフォルダ"
+
+#, kde-format
+msgctxt "@info"
+msgid "%1 images"
+msgstr "%1 枚の画像"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Exclude"
+msgstr "除外"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Automatically skipped technical folders (%1)"
+msgstr "自動的にスキップされた技術フォルダ（%1）"

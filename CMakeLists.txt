@@ -107,6 +107,9 @@ set_target_properties(kio_aisearch PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/kf6/kio"
     INSTALL_RPATH "\$ORIGIN/../../../..;${CMAKE_INSTALL_FULL_LIBDIR}"
 )
+target_compile_definitions(kio_aisearch PRIVATE
+    TRANSLATION_DOMAIN="kio_aisearch"
+)
 target_link_libraries(kio_aisearch PRIVATE
     Qt6::Core
     Qt6::DBus
@@ -155,4 +158,8 @@ endif()
 find_package(KF6KCMUtils QUIET)
 if(KF6KCMUtils_FOUND)
     add_subdirectory(kcm)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/po")
+    ki18n_install(po)
 endif()

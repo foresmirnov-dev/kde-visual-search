@@ -1,0 +1,96 @@
+# Ukrainian translations for kio_aisearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kio_aisearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Ukrainian\n"
+"Language: uk\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);\n"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech with timestamp"
+msgid "Speech · %1"
+msgstr "Мовлення · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech"
+msgid "Matched in speech"
+msgstr "Знайдено в мовленні"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched visually with timestamp"
+msgid "Frame · %1"
+msgstr "Кадр · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched"
+msgid "Matched in video"
+msgstr "Знайдено у відео"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Photo · visual match"
+msgstr "Фото · візуальний збіг"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Graphic · visual match"
+msgstr "Графіка · візуальний збіг"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Screenshot · visual match"
+msgstr "Знімок екрана · візуальний збіг"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Document scan · visual match"
+msgstr "Скан документа · візуальний збіг"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched by image content"
+msgstr "Знайдено за вмістом зображення"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "Розумний пошук"
+
+#, kde-format
+msgctxt "@title"
+msgid "Search results for “%1”"
+msgstr "Результати пошуку для «%1»"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched file name"
+msgstr "Збіг у назві файлу"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched document text"
+msgstr "Знайдено в тексті документа"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file content"
+msgstr "Знайдено у вмісті файлу"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file name"
+msgstr "Збіг у назві файлу"
+
+#, kde-format
+msgctxt "@info"
+msgid "Local Smart Search service is not running."
+msgstr "Локальна служба Розумного пошуку не запущена."

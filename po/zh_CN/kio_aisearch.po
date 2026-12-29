@@ -1,0 +1,96 @@
+# Simplified Chinese translations for kio_aisearch.
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+msgid ""
+msgstr ""
+"Project-Id-Version: kio_aisearch 0.1.0\n"
+"Report-Msgid-Bugs-To: https://github.com/foresmirnov-dev/kde-visual-search/issues\n"
+"POT-Creation-Date: 2026-12-30 00:00+0000\n"
+"PO-Revision-Date: 2026-12-30 00:00+0000\n"
+"Last-Translator: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>\n"
+"Language-Team: Simplified Chinese\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech with timestamp"
+msgid "Speech · %1"
+msgstr "语音 · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why media matched by speech"
+msgid "Matched in speech"
+msgstr "语音匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched visually with timestamp"
+msgid "Frame · %1"
+msgstr "画面 · %1"
+
+#, kde-format
+msgctxt "@info:tooltip reason why video matched"
+msgid "Matched in video"
+msgstr "视频匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Photo · visual match"
+msgstr "照片 · 视觉匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Graphic · visual match"
+msgstr "图像 · 视觉匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Screenshot · visual match"
+msgstr "截图 · 视觉匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Document scan · visual match"
+msgstr "文档扫描 · 视觉匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched by image content"
+msgstr "按图像内容匹配"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "智能搜索"
+
+#, kde-format
+msgctxt "@title"
+msgid "Search results for “%1”"
+msgstr "“%1”的搜索结果"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched file name"
+msgstr "文件名匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched"
+msgid "Matched document text"
+msgstr "文档内容匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file content"
+msgstr "文件内容匹配"
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched"
+msgid "Matched file name"
+msgstr "文件名匹配"
+
+#, kde-format
+msgctxt "@info"
+msgid "Local Smart Search service is not running."
+msgstr "本地智能搜索服务未运行。"
