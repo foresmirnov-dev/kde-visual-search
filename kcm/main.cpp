@@ -28,10 +28,13 @@ class KCMSmartSearch : public KQuickConfigModule
 {
     Q_OBJECT
     Q_PROPERTY(bool serviceAvailable READ serviceAvailable NOTIFY statusChanged)
+    Q_PROPERTY(bool modelsMissing READ modelsMissing NOTIFY statusChanged)
     Q_PROPERTY(bool indexing READ indexing NOTIFY statusChanged)
     Q_PROPERTY(bool paused READ paused NOTIFY statusChanged)
     Q_PROPERTY(QString pauseReason READ pauseReason NOTIFY statusChanged)
     Q_PROPERTY(qint64 indexedCount READ indexedCount NOTIFY statusChanged)
+    Q_PROPERTY(qint64 indexedVideos READ indexedVideos NOTIFY statusChanged)
+    Q_PROPERTY(qint64 indexedAudio READ indexedAudio NOTIFY statusChanged)
     Q_PROPERTY(qint64 queueRemaining READ queueRemaining NOTIFY statusChanged)
     Q_PROPERTY(QString formattedDbSize READ formattedDbSize NOTIFY statusChanged)
     Q_PROPERTY(QString deviceLabel READ deviceLabel NOTIFY statusChanged)
@@ -53,10 +56,13 @@ public:
     }
 
     bool serviceAvailable() const { return m_serviceAvailable; }
+    bool modelsMissing() const { return m_modelsMissing; }
     bool indexing() const { return m_indexing; }
     bool paused() const { return m_paused; }
     QString pauseReason() const { return m_pauseReason; }
     qint64 indexedCount() const { return m_indexedCount; }
+    qint64 indexedVideos() const { return m_indexedVideos; }
+    qint64 indexedAudio() const { return m_indexedAudio; }
     qint64 queueRemaining() const { return m_queueRemaining; }
     QString formattedDbSize() const { return m_formattedDbSize; }
     QString deviceLabel() const { return m_deviceLabel; }
@@ -96,6 +102,7 @@ public:
             }
             const QJsonObject o = QJsonDocument::fromJson(rep.value().toUtf8()).object();
             m_serviceAvailable = true;
+            m_modelsMissing = o.value(QStringLiteral("modelsMissing")).toBool();
             m_indexing = o.value(QStringLiteral("indexing")).toBool();
             m_paused = o.value(QStringLiteral("paused")).toBool();
             m_pauseReason = o.value(QStringLiteral("pauseReason")).toString();
@@ -120,14 +127,29 @@ public:
             };
             const QString vDev = formatDeviceLabel(o.value(QStringLiteral("visionDevice")).toString());
             const QString tDev = formatDeviceLabel(o.value(QStringLiteral("textDevice")).toString());
-            m_deviceLabel = !vDev.isEmpty() ? vDev : (!tDev.isEmpty() ? tDev : i18nc("@info", "Idle (worker unloaded)"));
+            QStringList availBackends;
+            for (const QJsonValue &bv : o.value(QStringLiteral("availableBackends")).toArray()) {
+                availBackends.append(bv.toString());
+            }
+            if (!vDev.isEmpty()) {
+                m_deviceLabel = vDev;
+            } else if (!tDev.isEmpty()) {
+                m_deviceLabel = tDev;
+            } else if (!availBackends.isEmpty()) {
+                m_deviceLabel = i18nc("@info", "Idle · ready: %1", availBackends.join(QStringLiteral(", ")));
+            } else {
+                m_deviceLabel = i18nc("@info", "Idle (worker unloaded)");
+            }
 
             const QJsonObject k = o.value(QStringLiteral("kinds")).toObject();
-            const qint64 vidCount = o.value(QStringLiteral("indexedVideos")).toInteger(k.value(QStringLiteral("video")).toInteger());
-            m_kindsSummary = i18nc("@info breakdown of indexed media",
-                                   "Photos: %1 · Videos: %2 · Screenshots: %3 · Documents: %4",
+            m_indexedVideos = o.value(QStringLiteral("indexedVideos")).toInteger(k.value(QStringLiteral("video")).toInteger());
+            m_indexedAudio = o.value(QStringLiteral("indexedAudio")).toInteger(k.value(QStringLiteral("audio")).toInteger());
+            m_kindsSummary = i18nc("@info breakdown of indexed visual/media items",
+                                   "Photos: %1 · Graphics: %2 · Videos: %3 · Audio: %4 · Screenshots: %5 · Document scans: %6",
                                    k.value(QStringLiteral("photo")).toInteger(),
-                                   vidCount,
+                                   k.value(QStringLiteral("infographic")).toInteger(),
+                                   m_indexedVideos,
+                                   m_indexedAudio,
                                    k.value(QStringLiteral("screenshot")).toInteger(),
                                    k.value(QStringLiteral("document")).toInteger());
             Q_EMIT statusChanged();
@@ -247,10 +269,13 @@ private:
     }
 
     bool m_serviceAvailable = false;
+    bool m_modelsMissing = false;
     bool m_indexing = false;
     bool m_paused = false;
     QString m_pauseReason;
     qint64 m_indexedCount = 0;
+    qint64 m_indexedVideos = 0;
+    qint64 m_indexedAudio = 0;
     qint64 m_queueRemaining = 0;
     QString m_formattedDbSize;
     QString m_deviceLabel;

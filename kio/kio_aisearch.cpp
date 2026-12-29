@@ -478,7 +478,7 @@ public:
         if (!visualServiceOk && !req.hybrid) {
             return KIO::WorkerResult::fail(
                 KIO::ERR_CANNOT_LAUNCH_PROCESS,
-                i18nc("@info", "Visual Photo Search service (kde-visual-searchd) is not running."));
+                i18nc("@info", "Local Smart Search service is not running."));
         }
 
         for (const QJsonValue &val : visualArray) {

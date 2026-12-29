@@ -76,7 +76,14 @@ KCM.SimpleKCM {
 
         Kirigami.InlineMessage {
             Layout.fillWidth: true
-            visible: kcm.serviceAvailable && (kcm.paused || kcm.indexing)
+            visible: kcm.serviceAvailable && kcm.modelsMissing
+            type: Kirigami.MessageType.Warning
+            text: i18nc("@info", "Smart Search models are not installed yet. Run scripts/download-models.sh to enable visual indexing.")
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            visible: kcm.serviceAvailable && !kcm.modelsMissing && (kcm.paused || kcm.indexing)
             type: Kirigami.MessageType.Information
             text: {
                 if (kcm.paused && kcm.pauseReason === "battery") {
@@ -111,16 +118,24 @@ KCM.SimpleKCM {
 
             QQC2.Label {
                 Layout.fillWidth: true
-                Kirigami.FormData.label: i18nc("@label", "Indexed Images:")
-                text: i18nc("@info", "%1 images (%2 on disk, 4× int8 compressed)", kcm.indexedCount, kcm.formattedDbSize)
+                Kirigami.FormData.label: i18nc("@label", "Indexed Media:")
+                text: i18nc("@info", "%1 images · %2 videos · %3 audio (%4 on disk)", kcm.indexedCount, kcm.indexedVideos, kcm.indexedAudio, kcm.formattedDbSize)
                 wrapMode: Text.WordWrap
             }
 
             QQC2.Label {
                 Layout.fillWidth: true
-                Kirigami.FormData.label: i18nc("@label", "Categories:")
+                Kirigami.FormData.label: i18nc("@label", "Media Categories:")
                 text: kcm.kindsSummary
                 wrapMode: Text.WordWrap
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                Kirigami.FormData.label: i18nc("@label", "Documents:")
+                text: i18nc("@info", "PDF, office, text files and OCR scans are indexed via File Search (Baloo)")
+                wrapMode: Text.WordWrap
+                opacity: 0.78
             }
 
             QQC2.Label {
