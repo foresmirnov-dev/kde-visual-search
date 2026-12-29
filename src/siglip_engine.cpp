@@ -5,8 +5,10 @@
 
 #include "siglip_engine.h"
 
+#include <QColorSpace>
 #include <QPainter>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -15,6 +17,85 @@ using namespace KdeInference;
 
 namespace KdeVisualSearch
 {
+
+const char *photoKindName(PhotoKind k)
+{
+    switch (k) {
+    case PhotoKind::Photo: return "photo";
+    case PhotoKind::Infographic: return "infographic";
+    case PhotoKind::Screenshot: return "screenshot";
+    case PhotoKind::Document: return "document";
+    case PhotoKind::TextureNoise: return "texture";
+    default: return "unknown";
+    }
+}
+
+std::optional<PhotoKind> parsePhotoKindToken(const QString &tok)
+{
+    const QString s = tok.trimmed().toLower();
+    if (s == QLatin1String("photo") || s == QLatin1String("photos") || s == QLatin1String("фото")) {
+        return PhotoKind::Photo;
+    }
+    if (s == QLatin1String("infographic") || s == QLatin1String("card") || s == QLatin1String("slide")
+        || s == QLatin1String("schema") || s == QLatin1String("инфографика") || s == QLatin1String("схема")) {
+        return PhotoKind::Infographic;
+    }
+    if (s == QLatin1String("screenshot") || s == QLatin1String("ui") || s == QLatin1String("скриншот")) {
+        return PhotoKind::Screenshot;
+    }
+    if (s == QLatin1String("document") || s == QLatin1String("doc") || s == QLatin1String("scan")
+        || s == QLatin1String("документ") || s == QLatin1String("скан")) {
+        return PhotoKind::Document;
+    }
+    if (s == QLatin1String("texture") || s == QLatin1String("noise") || s == QLatin1String("текстура")) {
+        return PhotoKind::TextureNoise;
+    }
+    return std::nullopt;
+}
+
+QuantizedEmbedding QuantizedEmbedding::quantize(const Embedding &emb)
+{
+    QuantizedEmbedding out;
+    float maxAbs = 0.0f;
+    for (float v : emb) {
+        const float a = std::fabs(v);
+        if (a > maxAbs) maxAbs = a;
+    }
+    if (maxAbs < 1e-9f) {
+        out.scale = 0.0f;
+        out.q.fill(0);
+        return out;
+    }
+    out.scale = maxAbs / 127.0f;
+    const float inv = 127.0f / maxAbs;
+    for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
+        const int qi = static_cast<int>(std::lround(emb[i] * inv));
+        out.q[i] = static_cast<int8_t>(std::clamp(qi, -127, 127));
+    }
+    return out;
+}
+
+float QuantizedEmbedding::dotWith(const QuantizedEmbedding &other) const
+{
+    int32_t acc = 0;
+    const int8_t *a = q.data();
+    const int8_t *b = other.q.data();
+    for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
+        acc += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+    }
+    return static_cast<float>(acc) * (scale * other.scale);
+}
+
+float QuantizedEmbedding::dotWithFloat(const Embedding &other) const
+{
+    float acc = 0.0f;
+    const int8_t *a = q.data();
+    const float *b = other.data();
+    for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
+        acc += static_cast<float>(a[i]) * b[i];
+    }
+    return acc * scale;
+}
 
 namespace
 {
@@ -56,23 +137,37 @@ const Tensor *pickPoolerOutput(const std::vector<NamedTensor> &outputs)
 QImage prepareRgb224(const QImage &src)
 {
     if (src.isNull()) return {};
+
+    // Convert Display-P3 / AdobeRGB camera color profiles to sRGB before vision inference (as in Immich).
+    // Only convert RGB color models (Grayscale8/Indexed8 return null on SRgb conversion in Qt6).
+    QImage srgb = src;
+    if (srgb.colorSpace().isValid()
+        && srgb.colorSpace().colorModel() == QColorSpace::ColorModel::Rgb
+        && srgb.colorSpace() != QColorSpace(QColorSpace::SRgb)) {
+        const QImage converted = srgb.convertedToColorSpace(QColorSpace(QColorSpace::SRgb));
+        if (!converted.isNull()) {
+            srgb = converted;
+        }
+    }
+
     QImage opaque;
-    if (src.hasAlphaChannel()) {
-        opaque = QImage(src.size(), QImage::Format_RGB888);
+    if (srgb.hasAlphaChannel()) {
+        opaque = QImage(srgb.size(), QImage::Format_RGB888);
         opaque.fill(Qt::white);
         QPainter p(&opaque);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        p.drawImage(0, 0, src);
+        p.drawImage(0, 0, srgb);
         p.end();
-    } else if (src.format() == QImage::Format_RGB888) {
-        opaque = src;
+    } else if (srgb.format() == QImage::Format_RGB888) {
+        opaque = srgb;
     } else {
-        opaque = src.convertToFormat(QImage::Format_RGB888);
+        opaque = srgb.convertToFormat(QImage::Format_RGB888);
     }
     if (opaque.isNull()) return {};
     if (opaque.width() == kImageSize && opaque.height() == kImageSize) {
         return opaque;
     }
+    // SigLIP2 preprocessor_config specifies exact squash resize to 224x224.
     return opaque.scaled(kImageSize, kImageSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 }
 
@@ -100,6 +195,15 @@ void SiglipEngine::setConfig(const SiglipConfig &cfg)
     }
     if (changed) {
         releaseAllSessions();
+        {
+            std::lock_guard<std::mutex> lk(m_textMutex);
+            m_textLru.clear();
+            m_textLruMap.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_anchorMutex);
+            m_anchorsReady = false;
+        }
     }
 }
 
@@ -233,9 +337,15 @@ std::optional<Embedding> SiglipEngine::encodeImage(const QImage &image, std::str
 std::optional<Embedding> SiglipEngine::encodeText(const QString &query, std::string *errorOut) noexcept
 {
     try {
+        const std::string key = query.trimmed().toLower().simplified().toUtf8().toStdString();
         const SiglipConfig cfg = config();
 
         std::lock_guard<std::mutex> lock(m_textMutex);
+        if (auto it = m_textLruMap.find(key); it != m_textLruMap.end()) {
+            m_textLru.splice(m_textLru.begin(), m_textLru, it->second);
+            return it->second->second;
+        }
+
         if (!ensureTextLocked(cfg, errorOut)) return std::nullopt;
 
         const auto ids = m_tokenizer.encode(query);
@@ -253,6 +363,13 @@ std::optional<Embedding> SiglipEngine::encodeText(const QString &query, std::str
             if (errorOut) *errorOut = "SigLIP2 text embedding was non-finite or zero";
             return std::nullopt;
         }
+
+        m_textLru.emplace_front(key, emb);
+        m_textLruMap[key] = m_textLru.begin();
+        while (m_textLru.size() > kTextCacheCap) {
+            m_textLruMap.erase(m_textLru.back().first);
+            m_textLru.pop_back();
+        }
         return emb;
     } catch (const std::exception &ex) {
         if (errorOut) *errorOut = ex.what();
@@ -261,6 +378,85 @@ std::optional<Embedding> SiglipEngine::encodeText(const QString &query, std::str
         if (errorOut) *errorOut = "Unknown error encoding text";
         return std::nullopt;
     }
+}
+
+bool SiglipEngine::copyKindAnchors(std::array<Embedding, 5> &out) noexcept
+{
+    std::lock_guard<std::mutex> lock(m_anchorMutex);
+    if (!m_anchorsReady) {
+        static const std::array<const char *, 5> kAnchorPrompts = {
+            "a real life camera photograph of people, buildings, nature, streets, travel or objects",
+            "an educational infographic card, diagram, chart, poster or presentation slide with blocks and icons",
+            "a computer desktop screenshot of a software window, dialog box, menu or graphical user interface",
+            "a scanned paper document, receipt, contract, certificate, form or printed text page",
+            "a flat 3d texture map, game sprite sheet, warning sticker decal, small icon or video thumbnail grid",
+        };
+
+        for (std::size_t i = 0; i < 5; ++i) {
+            auto emb = encodeText(QString::fromLatin1(kAnchorPrompts[i]));
+            if (!emb.has_value()) return false;
+            m_kindAnchors[i] = *emb;
+        }
+        m_anchorsReady = true;
+    }
+    out = m_kindAnchors;
+    return true;
+}
+
+PhotoKind SiglipEngine::classifyEmbedding(const Embedding &emb) noexcept
+{
+    std::array<Embedding, 5> anchors{};
+    if (!copyKindAnchors(anchors)) return PhotoKind::Unknown;
+
+    std::array<float, 5> scores{};
+    int bestIdx = 0;
+    float bestScore = -1e9f;
+    for (int i = 0; i < 5; ++i) {
+        float dot = 0.0f;
+        for (std::size_t d = 0; d < kEmbeddingDim; ++d) {
+            dot += emb[d] * anchors[i][d];
+        }
+        if (!std::isfinite(dot)) return PhotoKind::Photo;
+        scores[i] = dot;
+        if (dot > bestScore) {
+            bestScore = dot;
+            bestIdx = i;
+        }
+    }
+    // Avoid falsely hiding uncertain/low-contrast real photos as TextureNoise.
+    if (bestIdx == 4) {
+        float bestOther = std::max({scores[0], scores[1], scores[2], scores[3]});
+        if (bestScore < 0.04f || (bestScore - bestOther) < 0.008f) {
+            bestIdx = static_cast<int>(std::max_element(scores.begin(), scores.begin() + 4) - scores.begin());
+        }
+    }
+    return static_cast<PhotoKind>(bestIdx + 1);
+}
+
+PhotoKind SiglipEngine::classifyQuantized(const QuantizedEmbedding &qemb) noexcept
+{
+    std::array<Embedding, 5> anchors{};
+    if (!copyKindAnchors(anchors)) return PhotoKind::Unknown;
+
+    std::array<float, 5> scores{};
+    int bestIdx = 0;
+    float bestScore = -1e9f;
+    for (int i = 0; i < 5; ++i) {
+        const float dot = qemb.dotWithFloat(anchors[i]);
+        if (!std::isfinite(dot)) return PhotoKind::Photo;
+        scores[i] = dot;
+        if (dot > bestScore) {
+            bestScore = dot;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx == 4) {
+        float bestOther = std::max({scores[0], scores[1], scores[2], scores[3]});
+        if (bestScore < 0.04f || (bestScore - bestOther) < 0.008f) {
+            bestIdx = static_cast<int>(std::max_element(scores.begin(), scores.begin() + 4) - scores.begin());
+        }
+    }
+    return static_cast<PhotoKind>(bestIdx + 1);
 }
 
 void SiglipEngine::releaseVisionSession() noexcept

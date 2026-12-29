@@ -25,8 +25,8 @@ add_library(kde_visual_search_core STATIC
     src/siglip_engine.cpp
     src/vector_store.h
     src/vector_store.cpp
-    src/photo_scanner.h
-    src/photo_scanner.cpp
+    src/folder_advisor.h
+    src/folder_advisor.cpp
 )
 target_include_directories(kde_visual_search_core PUBLIC src)
 target_link_libraries(kde_visual_search_core PUBLIC

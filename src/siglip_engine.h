@@ -12,11 +12,14 @@
 #include <QString>
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace KdeVisualSearch
 {
@@ -24,9 +27,30 @@ namespace KdeVisualSearch
 constexpr std::size_t kEmbeddingDim = 768;
 using Embedding = std::array<float, kEmbeddingDim>;
 
+enum class PhotoKind : int {
+    Unknown = 0,
+    Photo = 1,
+    Infographic = 2,
+    Screenshot = 3,
+    Document = 4,
+    TextureNoise = 5,
+};
+
+const char *photoKindName(PhotoKind k);
+std::optional<PhotoKind> parsePhotoKindToken(const QString &tok);
+
+/// Compact 4x quantized embedding (float32 scale + int8[768] = 772 bytes vs 3072 bytes float32).
+struct QuantizedEmbedding {
+    float scale = 0.0f;
+    std::array<int8_t, kEmbeddingDim> q{};
+
+    static QuantizedEmbedding quantize(const Embedding &emb);
+    float dotWith(const QuantizedEmbedding &other) const;
+    float dotWithFloat(const Embedding &other) const;
+};
+
 struct SiglipConfig {
     std::string backendPreference = "auto";
-    /// Default GPU (with FP32 accumulation) -> CPU fallback; avoids NPU ConvInteger int8 bug.
     KdeInference::DeviceKind devicePreference = KdeInference::DeviceKind::Gpu;
     bool preferFloat32 = true;
 };
@@ -44,10 +68,13 @@ public:
     SiglipConfig config() const;
 
     bool ensureTokenizerLoaded(std::string *errorOut = nullptr) noexcept;
-    /// Encodes an image under m_visionMutex (never blocks concurrent text queries).
     std::optional<Embedding> encodeImage(const QImage &image, std::string *errorOut = nullptr) noexcept;
-    /// Encodes a text query under m_textMutex (never blocked by background photo indexing).
+    /// Encodes a text query (with 100-entry LRU cache to eliminate repeat latency).
     std::optional<Embedding> encodeText(const QString &query, std::string *errorOut = nullptr) noexcept;
+
+    /// Zero-shot visual kind classification using precomputed SigLIP2 text anchors (~0.01 ms per image).
+    PhotoKind classifyEmbedding(const Embedding &emb) noexcept;
+    PhotoKind classifyQuantized(const QuantizedEmbedding &qemb) noexcept;
 
     void releaseVisionSession() noexcept;
     void releaseAllSessions() noexcept;
@@ -59,6 +86,7 @@ public:
 private:
     bool ensureVisionLocked(const SiglipConfig &cfg, std::string *errorOut);
     bool ensureTextLocked(const SiglipConfig &cfg, std::string *errorOut);
+    bool copyKindAnchors(std::array<Embedding, 5> &out) noexcept;
 
     mutable std::mutex m_cfgMutex;
     SiglipConfig m_cfg;
@@ -72,6 +100,16 @@ private:
     std::mutex m_textMutex;
     SiglipBpeTokenizer m_tokenizer;
     std::unique_ptr<KdeInference::Session> m_textSession;
+
+    // 100-entry LRU cache for text query embeddings (as in Immich).
+    static constexpr std::size_t kTextCacheCap = 100;
+    std::list<std::pair<std::string, Embedding>> m_textLru;
+    std::unordered_map<std::string, decltype(m_textLru)::iterator> m_textLruMap;
+
+    // Cached zero-shot text anchors for PhotoKind classification.
+    std::mutex m_anchorMutex;
+    bool m_anchorsReady = false;
+    std::array<Embedding, 5> m_kindAnchors{};
 };
 
 } // namespace KdeVisualSearch

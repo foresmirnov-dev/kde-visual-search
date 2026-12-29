@@ -3,18 +3,20 @@
     SPDX-License-Identifier: LGPL-2.0-or-later
 */
 
-#include "photo_scanner.h"
+#include "folder_advisor.h"
 #include "siglip_engine.h"
 #include "vector_store.h"
 
 #include <QCoreApplication>
 #include <QDBusInterface>
 #include <QDBusReply>
+#include <QDir>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 
 #include <iomanip>
 #include <iostream>
@@ -28,7 +30,10 @@ void printUsage()
     std::cout << "kde-visual-search — Cross-vendor semantic photo search for KDE (SigLIP2 + libkde-inference)\n\n"
               << "Usage:\n"
               << "  kde-visual-search status\n"
-              << "  kde-visual-search search <query> [--limit 20] [--min-score 0.055]\n"
+              << "  kde-visual-search advisor [--apply-baloo]\n"
+              << "  kde-visual-search search <query> [--limit 20] [--min-score 0.045]\n"
+              << "      Supports inline filters: type:photo | type:infographic | type:screenshot | type:document | type:all\n"
+              << "      Supports negative terms: e.g. \"церковь -скриншот\"\n"
               << "  kde-visual-search reindex\n"
               << "  kde-visual-search index [folder1 folder2 ...]\n";
 }
@@ -44,6 +49,48 @@ int main(int argc, char **argv)
     }
 
     const QString cmd = args[1];
+
+    if (cmd == QLatin1String("advisor")) {
+        const bool applyBaloo = args.contains(QStringLiteral("--apply-baloo"));
+        const ScanSettings settings = loadDefaultScanSettings();
+        const AdvisorReport rep = scanAndAdvise(settings);
+
+        std::cout << "=== KDE Visual Search — Smart Folder Advisor ===\n";
+        std::cout << "Included roots:\n";
+        for (const QString &inc : settings.includeFolders) {
+            std::cout << "  + " << inc.toStdString() << "\n";
+        }
+        std::cout << "\nCandidate real images/infographics: " << rep.candidateImages.size() << "\n";
+        std::cout << "Auto-skipped directories:           " << rep.skippedDirs.size() << "\n";
+        std::cout << "Auto-skipped QA/contact files:      " << rep.skippedQaFiles << "\n";
+        std::cout << "Auto-skipped RAW+JPEG duplicates:   " << rep.skippedRawDuplicates << "\n\n";
+
+        std::size_t shown = 0;
+        for (const auto &d : rep.skippedDirs) {
+            if (shown++ < 25) {
+                std::cout << "  - " << d.path.toStdString() << "  [" << d.reason.toStdString() << "]\n";
+            }
+        }
+        if (rep.skippedDirs.size() > 25) {
+            std::cout << "  ... and " << (rep.skippedDirs.size() - 25) << " more skipped directories.\n";
+        }
+
+        if (applyBaloo && !rep.recommendedBalooExcludes.isEmpty()) {
+            std::cout << "\nSyncing " << rep.recommendedBalooExcludes.size() << " technical directories to Baloo excludes...\n";
+            int added = 0;
+            for (const QString &dir : rep.recommendedBalooExcludes) {
+                const QString normDir = dir.endsWith(QLatin1Char('/')) ? dir : (dir + QLatin1Char('/'));
+                if (QProcess::execute(QStringLiteral("balooctl6"),
+                                      {QStringLiteral("config"), QStringLiteral("add"), QStringLiteral("excludeFolders"), normDir})
+                    == 0) {
+                    ++added;
+                }
+            }
+            std::cout << "Synced " << added << " new folder exclude rules to Baloo.\n";
+        }
+        return 0;
+    }
+
     QDBusInterface iface(QStringLiteral("org.kde.KdeVisualSearch1"),
                          QStringLiteral("/org/kde/KdeVisualSearch1"),
                          QStringLiteral("org.kde.KdeVisualSearch1"),
@@ -58,7 +105,11 @@ int main(int argc, char **argv)
             }
         }
         VectorStore store;
-        store.open();
+        std::string err;
+        if (!store.open(VectorStore::defaultDbPath(), &err)) {
+            std::cerr << "Failed to open index: " << err << "\n";
+            return 1;
+        }
         std::cout << "{\"daemon\":false,\"indexedCount\":" << store.count() << "}\n";
         return 0;
     }
@@ -76,12 +127,16 @@ int main(int argc, char **argv)
     if (cmd == QLatin1String("search") && args.size() >= 3) {
         QString query;
         int limit = 20;
-        double minScore = 0.055;
+        double minScore = 0.045;
         for (int i = 2; i < args.size(); ++i) {
             if (args[i] == QLatin1String("--limit") && i + 1 < args.size()) {
-                limit = args[++i].toInt();
+                bool ok = false;
+                const int v = args[++i].toInt(&ok);
+                if (ok && v > 0) limit = v;
             } else if (args[i] == QLatin1String("--min-score") && i + 1 < args.size()) {
-                minScore = args[++i].toDouble();
+                bool ok = false;
+                const double v = args[++i].toDouble(&ok);
+                if (ok) minScore = v;
             } else {
                 if (!query.isEmpty()) query.append(QLatin1Char(' '));
                 query.append(args[i]);
@@ -95,13 +150,14 @@ int main(int argc, char **argv)
                 for (const QJsonValue &v : doc.array()) {
                     const QJsonObject o = v.toObject();
                     std::cout << std::fixed << std::setprecision(4) << o.value(QStringLiteral("score")).toDouble()
-                              << "  " << o.value(QStringLiteral("path")).toString().toStdString() << "\n";
+                              << "  [" << std::setw(11) << std::left
+                              << o.value(QStringLiteral("kind")).toString().toStdString() << std::right << "]  "
+                              << o.value(QStringLiteral("path")).toString().toStdString() << "\n";
                 }
                 return 0;
             }
         }
 
-        // Offline fallback when daemon is not running
         VectorStore store;
         std::string err;
         if (!store.open(VectorStore::defaultDbPath(), &err)) {
@@ -109,14 +165,15 @@ int main(int argc, char **argv)
             return 1;
         }
         SiglipEngine engine;
-        const auto qEmb = engine.encodeText(query, &err);
-        if (!qEmb.has_value()) {
+        const auto hits = runVisualSearch(engine, store, query, limit, static_cast<float>(minScore), &err);
+        if (!err.empty()) {
             std::cerr << "Text encode failed: " << err << "\n";
             return 1;
         }
-        const auto hits = store.search(*qEmb, limit, static_cast<float>(minScore));
         for (const auto &h : hits) {
-            std::cout << std::fixed << std::setprecision(4) << h.score << "  " << h.meta.path.toStdString() << "\n";
+            std::cout << std::fixed << std::setprecision(4) << h.score
+                      << "  [" << std::setw(11) << std::left << photoKindName(h.meta.kind) << std::right << "]  "
+                      << h.meta.path.toStdString() << "\n";
         }
         return 0;
     }
@@ -137,18 +194,24 @@ int main(int argc, char **argv)
         std::size_t added = 0;
         for (const QString &path : files) {
             const QFileInfo fi(path);
-            if (store.isUpToDate(path, fi.lastModified().toSecsSinceEpoch(), fi.size())) {
-                continue;
-            }
+            const int64_t mtime = fi.lastModified().toSecsSinceEpoch();
+            const int64_t fsize = fi.size();
+            if (store.isUpToDate(path, mtime, fsize)) continue;
+
             QImageReader reader(path);
             reader.setAutoTransform(true);
-            const QImage img = reader.read();
-            if (img.isNull() || img.width() < settings.minSidePx || img.height() < settings.minSidePx) {
-                continue;
+            const QSize sz = reader.size();
+            if (sz.isValid() && (sz.width() > 384 || sz.height() > 384)) {
+                reader.setScaledSize(sz.scaled(320, 320, Qt::KeepAspectRatio));
             }
+            const QImage img = reader.read();
+            if (img.isNull()) continue;
             if (const auto emb = engine.encodeImage(img, &err)) {
-                PhotoMeta meta{path, fi.lastModified().toSecsSinceEpoch(), fi.size(), img.width(), img.height()};
-                store.upsert(meta, *emb, engine.modelName());
+                const PhotoKind k = engine.classifyEmbedding(*emb);
+                const QString h = computeFastFileHash(path, fsize);
+                PhotoMeta meta{path, mtime, fsize, sz.isValid() ? sz.width() : img.width(),
+                               sz.isValid() ? sz.height() : img.height(), k, h};
+                store.upsertFloat(meta, *emb, engine.modelName());
                 ++added;
             }
         }

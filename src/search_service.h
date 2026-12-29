@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "photo_scanner.h"
+#include "folder_advisor.h"
 #include "siglip_engine.h"
 #include "vector_store.h"
 
@@ -16,9 +16,8 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <thread>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace KdeVisualSearch
@@ -37,16 +36,12 @@ public:
     void startBackgroundIndexing(const QStringList &overrideFolders = {});
     void stopBackgroundIndexing();
 
-    /// Direct C++ search used by KRunner adaptor and D-Bus SearchJson.
-    std::vector<SearchHit> searchSync(const QString &query, int limit, float minScore);
-    std::vector<PhotoMeta> recentPhotos(int limit) const;
+    std::vector<SearchHit> searchSync(const QString &query, int limit, float floorScore = 0.045f);
+    std::vector<PhotoMeta> recentPhotos(int limit, bool includeNoise = false) const;
 
 public Q_SLOTS:
-    /// Returns JSON array of {path, score, width, height, mtime, size}.
     QString SearchJson(const QString &query, int limit, double minScore);
-    /// Returns JSON object with indexedCount, indexing, queueRemaining, visionDevice, textDevice, model.
     QString StatusJson();
-    /// Triggers a background incremental re-scan of configured photo folders.
     void Reindex();
 
 private:
@@ -60,8 +55,6 @@ private:
     std::atomic<bool> m_indexing{false};
     std::atomic<int> m_queueRemaining{0};
     std::thread m_workerThread;
-    std::mutex m_skipMutex;
-    std::unordered_map<std::string, std::pair<int64_t, int64_t>> m_skippedFiles;
 };
 
 } // namespace KdeVisualSearch

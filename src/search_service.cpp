@@ -9,6 +9,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QJsonArray>
@@ -16,6 +17,14 @@
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QMetaObject>
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 Q_LOGGING_CATEGORY(KDE_VISUAL_SEARCH, "org.kde.visualsearch", QtInfoMsg)
 
@@ -29,7 +38,10 @@ SearchService::SearchService(QObject *parent)
     m_idleTimer.setInterval(45'000);
     connect(&m_idleTimer, &QTimer::timeout, this, [this]() {
         if (!m_indexing.load()) {
-            m_engine.releaseVisionSession();
+            m_engine.releaseAllSessions();
+#ifdef __GLIBC__
+            ::malloc_trim(0);
+#endif
         }
     });
 
@@ -52,7 +64,6 @@ bool SearchService::initialize(std::string *errorOut)
     if (!m_store.open(VectorStore::defaultDbPath(), errorOut)) {
         return false;
     }
-    // Pre-warm BPE tokenizer (uses fast binary cache after first run).
     std::string tokErr;
     if (!m_engine.ensureTokenizerLoaded(&tokErr)) {
         qCWarning(KDE_VISUAL_SEARCH) << "Tokenizer pre-load warning:" << QString::fromStdString(tokErr);
@@ -93,8 +104,42 @@ void SearchService::stopBackgroundIndexing()
 void SearchService::indexingLoop(ScanSettings settings)
 {
     try {
-        m_store.pruneMissing();
-        const auto files = collectImageFiles(settings);
+        // 1. Prune deleted files under mounted roots (protects unmounted volumes & external roots).
+        m_store.pruneMissing(settings.includeFolders);
+
+        // 2. Smart directory advisor scan.
+        const AdvisorReport advice = scanAndAdvise(settings);
+        const auto &files = advice.candidateImages;
+
+        // 3. Remove legacy v1 rows now excluded by Smart Folder Advisor (QA sheets, *_tex, raw/webp dups).
+        std::unordered_set<std::string> allowedSet;
+        allowedSet.reserve(files.size());
+        for (const QString &f : files) {
+            allowedSet.insert(f.toUtf8().toStdString());
+        }
+        const std::size_t prunedExcluded = m_store.pruneExcluded(allowedSet, settings.includeFolders);
+        if (prunedExcluded > 0) {
+            qCInfo(KDE_VISUAL_SEARCH) << "Pruned" << prunedExcluded << "previously indexed noise/excluded files";
+        }
+
+        // 4. Compress legacy float32 rows to 4x smaller int8 blobs once + VACUUM (no re-inference!).
+        const std::size_t compacted = m_store.compactLegacyFloatRows();
+        if (compacted > 0) {
+            qCInfo(KDE_VISUAL_SEARCH) << "Compacted" << compacted << "legacy float32 embeddings to int8 (4x smaller)";
+        }
+
+        // 5. Retroactively classify any existing entries with kind == Unknown (0 vision inference!).
+        const std::size_t classified = m_store.backfillUnknownKinds([this](const QuantizedEmbedding &q) {
+            return m_engine.classifyQuantized(q);
+        });
+        if (classified > 0) {
+            qCInfo(KDE_VISUAL_SEARCH) << "Classified visual kind for" << classified << "cached images";
+        }
+
+        std::unordered_set<std::string> topLevelDirs;
+        for (const QString &root : settings.includeFolders) {
+            topLevelDirs.insert(QDir::cleanPath(root).toUtf8().toStdString());
+        }
 
         std::vector<QString> pending;
         pending.reserve(files.size());
@@ -104,35 +149,55 @@ void SearchService::indexingLoop(ScanSettings settings)
             if (!fi.exists() || !fi.isFile() || !fi.isReadable()) continue;
             const int64_t mtime = fi.lastModified().toSecsSinceEpoch();
             const int64_t size = fi.size();
-            if (m_store.isUpToDate(path, mtime, size)) {
-                continue;
+            if (!m_store.isUpToDate(path, mtime, size)) {
+                pending.push_back(path);
             }
-            {
-                std::lock_guard<std::mutex> lock(m_skipMutex);
-                auto it = m_skippedFiles.find(path.toUtf8().toStdString());
-                if (it != m_skippedFiles.end() && it->second.first == mtime && it->second.second == size) {
-                    continue;
-                }
-            }
-            pending.push_back(path);
         }
 
         m_queueRemaining.store(static_cast<int>(pending.size()));
-        qCInfo(KDE_VISUAL_SEARCH) << "Visual search scan:" << files.size() << "images found,"
-                                  << pending.size() << "to index," << m_store.count() << "already cached";
+        qCInfo(KDE_VISUAL_SEARCH) << "Smart scan:" << files.size() << "candidates,"
+                                  << advice.skippedDirs.size() << "dirs skipped,"
+                                  << advice.skippedQaFiles << "QA sheets skipped,"
+                                  << advice.skippedRawDuplicates << "RAW/webp dups skipped,"
+                                  << pending.size() << "to index," << m_store.count() << "cached";
+
+        // Per-folder adaptive probe (soft, in-memory only — NEVER writes permanent markSkipped to SQLite!):
+        // if an unknown non-root subfolder has no already-indexed real images and its first 5/5
+        // newly encoded images are TextureNoise, skip the rest of that directory for this pass.
+        struct FolderProbe {
+            int total = 0;
+            int noise = 0;
+            bool skipRest = false;
+            bool disabled = false;
+            bool initialized = false;
+        };
+        std::unordered_map<std::string, FolderProbe> dirProbes;
 
         std::size_t done = 0;
         for (const QString &path : pending) {
             if (m_stop.load()) break;
 
             const QFileInfo fi(path);
+            const QString parentDir = fi.absolutePath();
+            const std::string dirKey = parentDir.toUtf8().toStdString();
+            auto &probe = dirProbes[dirKey];
+            if (!probe.initialized) {
+                probe.initialized = true;
+                if (topLevelDirs.count(dirKey) > 0 || m_store.hasNonNoiseInDir(parentDir)) {
+                    probe.disabled = true;
+                }
+            }
+
             const int64_t mtime = fi.lastModified().toSecsSinceEpoch();
             const int64_t fsize = fi.size();
-            auto markSkipped = [&]() {
-                std::lock_guard<std::mutex> lock(m_skipMutex);
-                m_skippedFiles[path.toUtf8().toStdString()] = {mtime, fsize};
-            };
 
+            if (probe.skipRest) {
+                ++done;
+                m_queueRemaining.store(static_cast<int>(pending.size() - done));
+                continue;
+            }
+
+            // Header-only size check BEFORE computing 1 MiB SHA-256 pre-hash (avoids wasted I/O).
             QImageReader reader(path);
             reader.setAutoTransform(true);
             const QSize sz = reader.size();
@@ -142,20 +207,31 @@ void SearchService::indexingLoop(ScanSettings settings)
                 origH = sz.height();
                 if (origW < settings.minSidePx || origH < settings.minSidePx
                     || static_cast<qint64>(origW) * static_cast<qint64>(origH) > 60'000'000LL) {
-                    markSkipped();
+                    m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                     ++done;
                     m_queueRemaining.store(static_cast<int>(pending.size() - done));
                     continue;
                 }
-                // Fast pre-scaled decode (e.g. libjpeg DCT 1/8 scaling): 5-8x faster and < 1 MiB RAM.
                 if (origW > 384 || origH > 384) {
                     reader.setScaledSize(sz.scaled(320, 320, Qt::KeepAspectRatio));
                 }
             }
 
+            // Fast head+tail SHA-256 lookup (rclip pattern): reuses embedding on rename/copy with 0 inference!
+            const QString fastHash = computeFastFileHash(path, fsize);
+            if (!fastHash.isEmpty()) {
+                if (const auto reused = m_store.lookupByHash(fastHash, fsize)) {
+                    PhotoMeta meta{path, mtime, fsize, origW, origH, reused->second, fastHash};
+                    m_store.upsert(meta, reused->first, m_engine.modelName());
+                    ++done;
+                    m_queueRemaining.store(static_cast<int>(pending.size() - done));
+                    continue;
+                }
+            }
+
             const QImage img = reader.read();
             if (img.isNull()) {
-                markSkipped();
+                m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                 ++done;
                 m_queueRemaining.store(static_cast<int>(pending.size() - done));
                 continue;
@@ -164,14 +240,13 @@ void SearchService::indexingLoop(ScanSettings settings)
                 origW = img.width();
                 origH = img.height();
                 if (origW < settings.minSidePx || origH < settings.minSidePx) {
-                    markSkipped();
+                    m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                     ++done;
                     m_queueRemaining.store(static_cast<int>(pending.size() - done));
                     continue;
                 }
             }
 
-            // Cooperative background-priority lease (only invoke if not stopping; check return status).
             if (m_stop.load()) break;
             KdeInference::AcceleratorLease lease;
             if (!lease.acquire(QStringLiteral("kde-visual-searchd"), QStringLiteral("background"), 320)) {
@@ -190,15 +265,24 @@ void SearchService::indexingLoop(ScanSettings settings)
             lease.release();
 
             if (emb.has_value()) {
-                PhotoMeta meta;
-                meta.path = path;
-                meta.mtime = mtime;
-                meta.size = fsize;
-                meta.width = origW;
-                meta.height = origH;
-                m_store.upsert(meta, *emb, m_engine.modelName());
+                const PhotoKind kind = m_engine.classifyEmbedding(*emb);
+                PhotoMeta meta{path, mtime, fsize, origW, origH, kind, fastHash};
+                m_store.upsertFloat(meta, *emb, m_engine.modelName());
+
+                if (!probe.disabled) {
+                    ++probe.total;
+                    if (kind == PhotoKind::TextureNoise) {
+                        ++probe.noise;
+                        if (probe.total >= 5 && probe.noise == probe.total) {
+                            probe.skipRest = true;
+                            qCInfo(KDE_VISUAL_SEARCH) << "Auto-skipping texture/noise directory (pass-only) after 5/5 probe:" << parentDir;
+                        }
+                    } else {
+                        probe.disabled = true;
+                    }
+                }
             } else {
-                markSkipped();
+                m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                 if (!err.empty()) {
                     qCWarning(KDE_VISUAL_SEARCH) << "Failed encoding" << path << ":" << QString::fromStdString(err);
                 }
@@ -208,7 +292,7 @@ void SearchService::indexingLoop(ScanSettings settings)
             m_queueRemaining.store(static_cast<int>(pending.size() - done));
         }
 
-        qCInfo(KDE_VISUAL_SEARCH) << "Background indexing finished. Total indexed photos:" << m_store.count();
+        qCInfo(KDE_VISUAL_SEARCH) << "Background indexing finished. Total indexed:" << m_store.count();
     } catch (const std::exception &ex) {
         qCWarning(KDE_VISUAL_SEARCH) << "Indexing loop exception:" << ex.what();
     } catch (...) {
@@ -220,24 +304,19 @@ void SearchService::indexingLoop(ScanSettings settings)
     QMetaObject::invokeMethod(&m_idleTimer, qOverload<>(&QTimer::start), Qt::QueuedConnection);
 }
 
-std::vector<SearchHit> SearchService::searchSync(const QString &query, int limit, float minScore)
+std::vector<SearchHit> SearchService::searchSync(const QString &query, int limit, float floorScore)
 {
-    const QString trimmed = query.trimmed();
-    if (trimmed.isEmpty()) {
-        return {};
-    }
     std::string err;
-    const auto qEmb = m_engine.encodeText(trimmed, &err);
-    if (!qEmb.has_value()) {
+    auto hits = runVisualSearch(m_engine, m_store, query, limit, floorScore, &err);
+    if (!err.empty()) {
         qCWarning(KDE_VISUAL_SEARCH) << "Text encode failed:" << QString::fromStdString(err);
-        return {};
     }
-    return m_store.search(*qEmb, std::clamp(limit, 1, 200), minScore);
+    return hits;
 }
 
-std::vector<PhotoMeta> SearchService::recentPhotos(int limit) const
+std::vector<PhotoMeta> SearchService::recentPhotos(int limit, bool includeNoise) const
 {
-    return m_store.recentPhotos(std::clamp(limit, 1, 200));
+    return m_store.recentPhotos(std::clamp(limit, 1, 200), includeNoise);
 }
 
 QString SearchService::SearchJson(const QString &query, int limit, double minScore)
@@ -245,11 +324,12 @@ QString SearchService::SearchJson(const QString &query, int limit, double minSco
     QJsonArray arr;
     const QString trimmed = query.trimmed();
     if (trimmed.isEmpty()) {
-        const auto rec = recentPhotos(limit > 0 ? limit : 60);
+        const auto rec = recentPhotos(limit > 0 ? limit : 60, false);
         for (const auto &m : rec) {
             QJsonObject o;
             o.insert(QStringLiteral("path"), m.path);
             o.insert(QStringLiteral("score"), 1.0);
+            o.insert(QStringLiteral("kind"), QString::fromLatin1(photoKindName(m.kind)));
             o.insert(QStringLiteral("width"), m.width);
             o.insert(QStringLiteral("height"), m.height);
             o.insert(QStringLiteral("mtime"), static_cast<qint64>(m.mtime));
@@ -262,6 +342,7 @@ QString SearchService::SearchJson(const QString &query, int limit, double minSco
             QJsonObject o;
             o.insert(QStringLiteral("path"), h.meta.path);
             o.insert(QStringLiteral("score"), static_cast<double>(h.score));
+            o.insert(QStringLiteral("kind"), QString::fromLatin1(photoKindName(h.meta.kind)));
             o.insert(QStringLiteral("width"), h.meta.width);
             o.insert(QStringLiteral("height"), h.meta.height);
             o.insert(QStringLiteral("mtime"), static_cast<qint64>(h.meta.mtime));
@@ -274,8 +355,16 @@ QString SearchService::SearchJson(const QString &query, int limit, double minSco
 
 QString SearchService::StatusJson()
 {
+    QJsonObject kinds;
+    kinds.insert(QStringLiteral("photo"), static_cast<qint64>(m_store.countByKind(PhotoKind::Photo)));
+    kinds.insert(QStringLiteral("infographic"), static_cast<qint64>(m_store.countByKind(PhotoKind::Infographic)));
+    kinds.insert(QStringLiteral("screenshot"), static_cast<qint64>(m_store.countByKind(PhotoKind::Screenshot)));
+    kinds.insert(QStringLiteral("document"), static_cast<qint64>(m_store.countByKind(PhotoKind::Document)));
+    kinds.insert(QStringLiteral("texture"), static_cast<qint64>(m_store.countByKind(PhotoKind::TextureNoise)));
+
     QJsonObject obj;
     obj.insert(QStringLiteral("indexedCount"), static_cast<qint64>(m_store.count()));
+    obj.insert(QStringLiteral("kinds"), kinds);
     obj.insert(QStringLiteral("indexing"), m_indexing.load());
     obj.insert(QStringLiteral("queueRemaining"), m_queueRemaining.load());
     obj.insert(QStringLiteral("visionDevice"), QString::fromStdString(m_engine.visionDevice()));
