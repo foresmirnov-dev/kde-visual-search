@@ -250,7 +250,7 @@ void SearchService::reloadLocalAiConfig()
         m_stop.store(true);
         qCInfo(KDE_VISUAL_SEARCH) << "Background visual indexing paused after kde-local-airc power policy update";
     } else if (wasPaused && !nowPaused) {
-        m_powerOverride.store(false);
+        m_userForcedResume.store(false);
         startBackgroundIndexing();
     }
 }
@@ -321,9 +321,11 @@ void SearchService::onUPowerPropertiesChanged(const QString &interfaceName,
         return;
     }
     const bool onBatt = changedProperties.value(QStringLiteral("OnBattery")).toBool();
-    m_onBattery.store(onBatt);
+    const bool prevBatt = m_onBattery.exchange(onBatt);
+    if (prevBatt != onBatt) {
+        m_userForcedResume.store(false);
+    }
     if (!onBatt && !m_powerSaver.load()) {
-        m_powerOverride.store(false);
         if (!m_userPaused.load()) {
             startBackgroundIndexing();
         }
@@ -339,9 +341,11 @@ void SearchService::onPowerProfilePropertiesChanged(const QString &interfaceName
         return;
     }
     const bool saver = (changedProperties.value(QStringLiteral("ActiveProfile")).toString() == QLatin1String("power-saver"));
-    m_powerSaver.store(saver);
+    const bool prevSaver = m_powerSaver.exchange(saver);
+    if (prevSaver != saver) {
+        m_userForcedResume.store(false);
+    }
     if (!saver && !m_onBattery.load()) {
-        m_powerOverride.store(false);
         if (!m_userPaused.load()) {
             startBackgroundIndexing();
         }
@@ -391,16 +395,22 @@ bool SearchService::isPowerSaverPaused() const
     return m_pauseOnPowerSaver.load() && m_powerSaver.load();
 }
 
+bool SearchService::isPowerBlocked() const
+{
+    return (isBatteryPaused() || isPowerSaverPaused()) && !m_userForcedResume.load();
+}
+
 bool SearchService::isPaused() const
 {
     if (m_userPaused.load()) return true;
-    if ((isBatteryPaused() || isPowerSaverPaused()) && !m_powerOverride.load()) return true;
+    if (isPowerBlocked()) return true;
     return false;
 }
 
 void SearchService::Pause()
 {
     m_userPaused.store(true);
+    m_userForcedResume.store(false);
     m_stop.store(true);
     qCInfo(KDE_VISUAL_SEARCH) << "Background visual indexing paused by user";
 }
@@ -409,7 +419,7 @@ void SearchService::Resume()
 {
     m_userPaused.store(false);
     if (isBatteryPaused() || isPowerSaverPaused()) {
-        m_powerOverride.store(true);
+        m_userForcedResume.store(true);
     }
     qCInfo(KDE_VISUAL_SEARCH) << "Background visual indexing resumed";
     startBackgroundIndexing();
@@ -603,11 +613,11 @@ void SearchService::indexingLoop(ScanSettings settings)
             pendingImages = std::move(reordered);
         }
 
-        // Index videos & audio speech strictly when not paused by battery/power-saver policy.
+        // Index videos & audio speech when not paused by battery/power-saver policy (or explicitly resumed by user).
         std::vector<CandidateFile> pendingVideos;
         std::vector<CandidateFile> pendingAudio;
         std::vector<CandidateFile> pendingDocs;
-        if (!isBatteryPaused() && !isPowerSaverPaused()) {
+        if (!isPowerBlocked()) {
             pendingVideos.reserve(videoFiles.size());
             for (const auto &vf : videoFiles) {
                 if (m_stop.load() || isPaused()) break;
@@ -820,9 +830,9 @@ void SearchService::indexingLoop(ScanSettings settings)
             m_queueRemaining.store(static_cast<int>(totalPending - done));
         }
 
-        // Index videos strictly on AC power using the same isolated worker (keyframe-seek via libavformat).
+        // Index videos when not blocked by power policy (explicit Resume() overrides battery pause).
         for (const auto &vf : pendingVideos) {
-            if (m_stop.load() || isPaused() || isBatteryPaused() || isPowerSaverPaused()) break;
+            if (m_stop.load() || isPaused()) break;
 
             if (ensureWorker()) {
                 QJsonObject reqObj;
@@ -915,7 +925,7 @@ void SearchService::indexingLoop(ScanSettings settings)
 
         // Index audio / voice recordings via TinyASR speech-to-text (timestamps + snippets in FTS5).
         for (const auto &af : pendingAudio) {
-            if (m_stop.load() || isPaused() || isBatteryPaused() || isPowerSaverPaused()) break;
+            if (m_stop.load() || isPaused()) break;
 
             if (processedInCurrentWorker >= kWorkerRecycleBatch || lastWorkerRssMb > kWorkerMaxRssMb) {
                 stopWorker();
@@ -995,7 +1005,7 @@ void SearchService::indexingLoop(ScanSettings settings)
         // Index opt-in semantic document chunks (`doc_chunks`) in the isolated worker.
         if (wantDocSemantic && docModel.has_value() && !pendingDocs.empty()) {
             for (const auto &df : pendingDocs) {
-                if (m_stop.load() || isPaused() || isBatteryPaused() || isPowerSaverPaused()) break;
+                if (m_stop.load() || isPaused()) break;
 
                 if (processedInCurrentWorker >= kWorkerRecycleBatch || lastWorkerRssMb > kWorkerMaxRssMb) {
                     stopWorker();
@@ -1361,9 +1371,9 @@ QString SearchService::StatusJson()
     QString pauseReason;
     if (m_userPaused.load()) {
         pauseReason = QStringLiteral("user");
-    } else if (isBatteryPaused() && !m_powerOverride.load()) {
+    } else if (isBatteryPaused() && !m_userForcedResume.load()) {
         pauseReason = QStringLiteral("battery");
-    } else if (isPowerSaverPaused() && !m_powerOverride.load()) {
+    } else if (isPowerSaverPaused() && !m_userForcedResume.load()) {
         pauseReason = QStringLiteral("power-saver");
     }
 

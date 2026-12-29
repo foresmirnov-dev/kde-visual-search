@@ -83,6 +83,7 @@ private:
     void updateWatchedDirectories(const QStringList &dirs);
     bool isBatteryPaused() const;
     bool isPowerSaverPaused() const;
+    bool isPowerBlocked() const;
     bool isPaused() const;
     void indexingLoop(ScanSettings settings);
 
@@ -102,7 +103,7 @@ private:
     std::atomic<bool> m_pauseOnPowerSaver{true};
     std::atomic<bool> m_onBattery{false};
     std::atomic<bool> m_powerSaver{false};
-    std::atomic<bool> m_powerOverride{false};
+    std::atomic<bool> m_userForcedResume{false};
     std::atomic<bool> m_modelsMissing{false};
     std::atomic<int> m_queueRemaining{0};
     std::atomic<int> m_totalCandidates{0};

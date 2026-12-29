@@ -1719,28 +1719,34 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
     // Explicit low-floor unit tests (<0.075) and high-floor image-similarity searches (>=0.35) keep caller values.
     const bool calibrate = (opts.floorScore >= 0.075f && opts.floorScore < 0.35f);
     float photoFloor = opts.floorScore;
+    float tailPhotoFloor = opts.floorScore;
     float videoFloor = opts.floorScore;
     float effectiveGap = opts.adaptiveGap;
     if (calibrate) {
         if (!opts.kindFilter.has_value()) {
             photoFloor = std::max(photoFloor, 0.095f);
+            tailPhotoFloor = photoFloor;
             videoFloor = std::max(videoFloor, 0.115f);
         } else {
             switch (*opts.kindFilter) {
             case PhotoKind::Photo:
                 photoFloor = std::max(photoFloor, 0.098f);
-                effectiveGap = std::min(effectiveGap, 0.022f);
+                tailPhotoFloor = std::min(photoFloor, std::max(0.064f, opts.tailFloorScore));
+                effectiveGap = std::clamp(effectiveGap, 0.015f, 0.070f);
                 break;
             case PhotoKind::Infographic:
                 photoFloor = std::max(photoFloor, 0.095f);
+                tailPhotoFloor = photoFloor;
                 effectiveGap = std::min(effectiveGap, 0.022f);
                 break;
             case PhotoKind::Screenshot:
                 photoFloor = std::max(photoFloor, 0.095f);
+                tailPhotoFloor = photoFloor;
                 effectiveGap = std::min(effectiveGap, 0.024f);
                 break;
             case PhotoKind::Document:
                 photoFloor = std::max(photoFloor, 0.098f);
+                tailPhotoFloor = photoFloor;
                 effectiveGap = std::min(effectiveGap, 0.020f);
                 break;
             case PhotoKind::Video:
@@ -1771,7 +1777,8 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
         double scoreSum = 0.0;
         double scoreSumSq = 0.0;
         std::size_t scannedCount = 0;
-        const float preLexFloor = lexTerms.isEmpty() ? photoFloor : (photoFloor - 0.015f);
+        const float scanFloor = tailPhotoFloor;
+        const float preLexFloor = lexTerms.isEmpty() ? scanFloor : (scanFloor - 0.015f);
         for (std::size_t i = 0; i < n; ++i) {
             const uint8_t k = m_kinds[i];
             if (hasKind) {
@@ -1787,7 +1794,7 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             scoreSumSq += static_cast<double>(semScore) * static_cast<double>(semScore);
             ++scannedCount;
             if (trackDocDist) docDistScores.push_back(semScore);
-            if (semScore >= photoFloor) {
+            if (semScore >= scanFloor) {
                 photoCands.push_back(ScoredCand{semScore, i, false, -1, false});
             } else if (semScore >= preLexFloor) {
                 // Allow strong filename/path lexical match (+0.015) to rescue near-threshold visual hits
@@ -1801,12 +1808,14 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             }
         }
 
-        // Per-query statistical Z-score filter for Photos, Graphics (Infographic), and Screenshots
-        // (0 ms overhead, computed in the same pass): abstract non-visual words ("концентрацию",
-        // "дедлайн", "законодательство", "НПА", "compliance") produce a shifted flat background
-        // distribution, whereas genuine visual hits stand out cleanly above mean + z * effStd.
-        float statMinFloor = photoFloor;
-        const bool applyZScore = calibrate && scannedCount >= 30 && hasKind
+        // Per-query two-stage statistical Z-score filter for Photos, Graphics (Infographic), and Screenshots
+        // (0 ms overhead, computed in the same pass, active for any folder with N >= 5 items):
+        //   Stage 1 (query acceptance on top-1): requires at least one genuine peak >= mean + minZScore * effStd
+        //           and >= photoFloor, rejecting flat abstract noise and weak OOD queries even on small folders.
+        //   Stage 2 (tail recall once top-1 passes): keeps sibling hits >= max(tailPhotoFloor, mean + tailZScore * effStd).
+        float top1MinFloor = photoFloor;
+        float tailMinFloor = tailPhotoFloor;
+        const bool applyZScore = calibrate && scannedCount >= 5 && hasKind
             && (*opts.kindFilter == PhotoKind::Photo
                 || *opts.kindFilter == PhotoKind::Infographic
                 || *opts.kindFilter == PhotoKind::Screenshot);
@@ -1814,29 +1823,58 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             const double mean = scoreSum / static_cast<double>(scannedCount);
             const double var = std::max(0.0, scoreSumSq / static_cast<double>(scannedCount) - mean * mean);
             const double sd = std::sqrt(var);
-            // Clamp effective std so narrow abstract queries cannot inflate Z-scores and rich multi-hit
-            // visual collections ("храм", "сварщик") are not penalized for a heavy right tail.
+            // Clamp effective std so narrow abstract queries (especially at small N) cannot inflate Z-scores
+            // and rich multi-hit visual collections are not penalized for a heavy right tail.
             const double effStd = std::clamp(sd, 0.0180, 0.0200);
-            const double zFloor = mean + static_cast<double>(opts.minZScore) * effStd;
-            statMinFloor = std::max(statMinFloor, static_cast<float>(zFloor));
+            const double zFloorTop1 = mean + static_cast<double>(opts.minZScore) * effStd;
+            const double effTailZ = std::min(static_cast<double>(opts.minZScore), static_cast<double>(opts.tailZScore));
+            const double zFloorTail = mean + effTailZ * effStd;
+            top1MinFloor = std::max(top1MinFloor, static_cast<float>(zFloorTop1));
+            tailMinFloor = std::min(top1MinFloor, std::max(tailMinFloor, static_cast<float>(zFloorTail)));
         }
 
         // For scanned-document image search, require a real peak above the collection median
         // so generic text-bearing queries ("mars codex") don't flood results with every scanned page.
-        float docMinFloor = statMinFloor;
         if (trackDocDist && docDistScores.size() >= 15) {
             const std::size_t midIdx = docDistScores.size() / 2;
             std::nth_element(docDistScores.begin(),
                              docDistScores.begin() + static_cast<std::ptrdiff_t>(midIdx),
                              docDistScores.end());
             const float median = docDistScores[midIdx];
-            docMinFloor = std::max(docMinFloor, std::min(0.145f, median + 0.025f));
+            const float docFloor = std::min(0.145f, median + 0.025f);
+            top1MinFloor = std::max(top1MinFloor, docFloor);
+            tailMinFloor = std::max(tailMinFloor, docFloor);
         }
 
+        // Compositional grounding for long multi-word queries (>=3 content words): prevent single-word
+        // shortcuts (e.g. matching only "Mars" on a 5-word fantasy OOD query) by requiring at least 2
+        // distinct content words to align meaningfully with the candidate image.
+        auto passesCompositionalCheck = [&](std::size_t photoIdx) -> bool {
+            if (opts.contentWordEmbeddings.size() < 3) return true;
+            int matchedWords = 0;
+            const int needWords = std::max(2, static_cast<int>((opts.contentWordEmbeddings.size() + 1) / 2));
+            for (const auto &wEmb : opts.contentWordEmbeddings) {
+                if (m_vectors[photoIdx].dotWith(wEmb) >= 0.078f) {
+                    if (++matchedWords >= needWords) return true;
+                }
+            }
+            return false;
+        };
+
+        bool hasAcceptedTop1 = false;
         for (const ScoredCand &c : photoCands) {
-            if (c.score >= docMinFloor) {
-                if (c.score > topSemScore) topSemScore = c.score;
-                scored.push_back(c);
+            if (c.score >= top1MinFloor && passesCompositionalCheck(c.idx)) {
+                hasAcceptedTop1 = true;
+                break;
+            }
+        }
+
+        if (hasAcceptedTop1) {
+            for (const ScoredCand &c : photoCands) {
+                if (c.score >= tailMinFloor && passesCompositionalCheck(c.idx)) {
+                    if (c.score > topSemScore) topSemScore = c.score;
+                    scored.push_back(c);
+                }
             }
         }
     }
@@ -2612,21 +2650,19 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
                 }
             }
 
-            // Mixed-script / multi-word technical queries (e.g. "сварка TIG", "схема эвакуации"):
+            // Two-word mixed-script / technical queries (e.g. "сварка TIG", "схема эвакуации"):
             // a technical acronym or qualifier can pull the joint phrase's concreteness down even
-            // when a constituent word is strongly visual ("сварка"). Evaluate up to 4 content tokens.
+            // when a constituent word is strongly visual ("сварка"). Restrict to 2-word queries so
+            // long abstract/OOD multi-word phrases don't inherit concreteness from a single word.
             if (conc < 0.026f) {
                 const QStringList words = pq.positiveText.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-                if (words.size() >= 2) {
-                    int checked = 0;
+                if (words.size() == 2) {
                     for (const QString &w : words) {
-                        if (checked >= 4) break;
                         QString clean;
                         for (const QChar ch : w) {
                             if (ch.isLetterOrNumber()) clean.append(ch);
                         }
                         if (clean.size() < 3) continue;
-                        ++checked;
                         if (const auto tokEmb = engine.encodeText(QStringLiteral("a photo of ") + clean)) {
                             const float tokConc = engine.visualConcreteness(*tokEmb);
                             if (tokConc > conc) {
@@ -2640,26 +2676,67 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
             if (*pq.kindFilter == PhotoKind::Photo) {
                 if (conc < 0.012f) {
                     opts.minZScore = 5.0f;
-                } else if (conc < 0.026f) {
-                    opts.minZScore = 4.0f;
+                    opts.tailZScore = 5.0f;
+                    opts.tailFloorScore = 0.098f;
+                    opts.adaptiveGap = 0.022f;
+                } else if (conc < 0.022f) {
+                    opts.minZScore = 3.65f;
+                    opts.tailZScore = 1.65f;
+                    opts.tailFloorScore = 0.072f;
+                    opts.adaptiveGap = 0.048f;
                 } else {
                     opts.minZScore = 2.75f;
+                    opts.tailZScore = 1.15f;
+                    opts.tailFloorScore = 0.066f;
+                    opts.adaptiveGap = 0.062f;
+                }
+
+                // Collect content word embeddings for multi-word compositional grounding (>=3 content words)
+                // so partial 1-word hits on absurd/OOD phrases ("единорог ест мороженое на марсе") are rejected.
+                static const std::unordered_set<std::string> kStopWords = {
+                    "the", "and", "for", "with", "from", "into", "onto", "over", "under", "near", "this", "that",
+                    "для", "над", "под", "при", "про", "без", "или", "как", "это", "его", "она", "они", "ест",
+                };
+                QStringList contentWords;
+                for (const QString &w : pq.positiveText.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+                    QString clean;
+                    for (const QChar ch : w) {
+                        if (ch.isLetterOrNumber()) clean.append(ch.toLower());
+                    }
+                    if (clean.size() >= 4 && kStopWords.count(clean.toUtf8().toStdString()) == 0) {
+                        contentWords.push_back(clean);
+                    }
+                }
+                if (contentWords.size() >= 3) {
+                    const int maxWords = std::min<int>(static_cast<int>(contentWords.size()), 5);
+                    opts.contentWordEmbeddings.reserve(static_cast<std::size_t>(maxWords));
+                    for (int wi = 0; wi < maxWords; ++wi) {
+                        if (const auto wEmb = engine.encodeText(QStringLiteral("a photo of ") + contentWords[wi])) {
+                            opts.contentWordEmbeddings.push_back(QuantizedEmbedding::quantize(*wEmb));
+                        }
+                    }
                 }
             } else if (*pq.kindFilter == PhotoKind::Infographic) {
                 if (conc < 0.012f) {
-                    opts.minZScore = 4.5f;
+                    opts.minZScore = 4.6f;
+                    opts.tailZScore = 4.6f;
                 } else if (conc < 0.026f) {
-                    opts.minZScore = 3.5f;
+                    opts.minZScore = 3.8f;
+                    opts.tailZScore = 3.8f;
                 } else {
                     opts.minZScore = 2.85f;
+                    opts.tailZScore = 2.50f;
                 }
             } else if (*pq.kindFilter == PhotoKind::Screenshot) {
                 if (conc < 0.012f) {
-                    opts.minZScore = 3.5f;
+                    opts.minZScore = 4.6f;
+                    opts.tailZScore = 4.6f;
                 } else if (conc < 0.026f) {
-                    opts.minZScore = 2.85f;
+                    opts.minZScore = 3.8f;
+                    opts.tailZScore = 3.8f;
                 } else {
-                    opts.minZScore = 2.35f;
+                    opts.minZScore = 2.50f;
+                    opts.tailZScore = 2.35f;
                 }
             }
         }

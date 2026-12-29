@@ -113,8 +113,14 @@ struct SearchOptions {
     /// Collapse near-duplicate copies/resized variants (cosine >= 0.985) so burst shots don't flood top hits.
     bool collapseNearDuplicates = true;
     /// Per-query statistical Z-score cutoff for Photos, Graphics (Infographic), and Screenshots
-    /// (`score >= mean + minZScore * effStd`).
+    /// (`top1 >= mean + minZScore * effStd` for query acceptance; secondary hits use `tailZScore`).
     float minZScore = 2.75f;
+    /// Tail Z-score for secondary hits (#2..#N) once top-1 passes the acceptance gate.
+    float tailZScore = 2.75f;
+    /// Minimum floor for secondary hits (#2..#N) once top-1 passes the acceptance gate (<= floorScore).
+    float tailFloorScore = 0.098f;
+    /// Optional per-word embeddings for compositional grounding on long multi-word queries (>=3 content words).
+    std::vector<QuantizedEmbedding> contentWordEmbeddings;
 };
 
 struct ParsedVisualQuery {
