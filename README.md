@@ -139,7 +139,12 @@ kioclient ls "aisearch:/?q=cathedral&hybrid=0&kind=photo"
 kcmshell6 kcm_smartsearch
 ```
 
-In **Dolphin**, open `aisearch:/<query>` (for example `aisearch:/type:photo mountain lake`). In **KRunner** (`Alt+Space`), type `photo <query>` / `фото <запрос>` to view matches with thumbnails and open all results in Dolphin.
+In **Dolphin**, open `aisearch:/<query>` (for example `aisearch:/type:photo mountain lake`). For native Search Bar category tabs (`All`, `Photos`, `Graphics`, `Videos`, `Audio`, `Screenshots`, `Documents`), an optional Dolphin integration patch is included in [`patches/0001-dolphin-unified-smart-search.patch`](patches/0001-dolphin-unified-smart-search.patch) (zero new library dependencies in Dolphin — communicates purely over KIO + session D-Bus). In **KRunner** (`Alt+Space`), type `photo <query>` / `фото <запрос>` to view matches with thumbnails and open all results in Dolphin.
+
+## Related Repositories
+
+- **[`kde-inference`](https://github.com/foresmirnov-dev/kde-inference)** — Required cross-vendor inference plugin library (`OpenVINO` + `ONNX Runtime`, zero vendor lock-in).
+- **[`kfilemetadata-ai-ocr`](https://github.com/foresmirnov-dev/kfilemetadata-ai-ocr)** — Optional Baloo / KFileMetaData OCR extractor for indexing text inside images and scanned PDFs.
 
 ## License
 

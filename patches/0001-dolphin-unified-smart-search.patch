@@ -1,0 +1,1116 @@
+From 28e61c1a6bb34408438f36e00d11ae4fde2517a3 Mon Sep 17 00:00:00 2001
+From: foresmirnov-dev <308812133+foresmirnov-dev@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:07:18 +0530
+Subject: [PATCH] search: Integrate unified Smart Search (files, OCR & visual
+ photos) with relevance ordering into Search::Bar
+
+---
+ src/dolphinurlnavigator.cpp                   |   2 +-
+ src/dolphinviewcontainer.cpp                  |  81 +++++-
+ src/kitemviews/kfileitemmodel.cpp             |  21 ++
+ src/kitemviews/kfileitemmodelrolesupdater.cpp |   7 +
+ .../private/kbaloorolesprovider.cpp           |   5 +-
+ src/search/bar.cpp                            | 264 ++++++++++++++++--
+ src/search/bar.h                              |  19 ++
+ src/search/barsecondrowflowlayout.cpp         |  13 +-
+ src/search/dolphin_searchsettings.kcfg        |   4 +
+ src/search/dolphinquery.cpp                   | 122 ++++++++
+ src/search/dolphinquery.h                     |  19 ++
+ src/search/popup.cpp                          |  74 ++++-
+ src/search/popup.h                            |   5 +
+ src/tests/dolphinquerytest.cpp                |  23 ++
+ src/views/dolphinview.cpp                     |  12 +-
+ 15 files changed, 640 insertions(+), 31 deletions(-)
+
+diff --git a/src/dolphinurlnavigator.cpp b/src/dolphinurlnavigator.cpp
+index 5c32538..d7366d0 100644
+--- a/src/dolphinurlnavigator.cpp
++++ b/src/dolphinurlnavigator.cpp
+@@ -30,7 +30,7 @@ DolphinUrlNavigator::DolphinUrlNavigator(const QUrl &url, QWidget *parent)
+     : KUrlNavigator(DolphinPlacesModelSingleton::instance().placesModel(), url, parent)
+ {
+     const GeneralSettings *settings = GeneralSettings::self();
+-    setUrlEditable(settings->editableUrl());
++    setUrlEditable(url.scheme() == QLatin1String("aisearch") ? false : settings->editableUrl());
+     setShowFullPath(settings->showFullPath());
+     setHomeUrl(Dolphin::homeUrl());
+     setPlacesSelectorVisible(DolphinUrlNavigatorsController::placesSelectorVisible());
+diff --git a/src/dolphinviewcontainer.cpp b/src/dolphinviewcontainer.cpp
+index 8ee4f21..b6cea86 100644
+--- a/src/dolphinviewcontainer.cpp
++++ b/src/dolphinviewcontainer.cpp
+@@ -121,12 +121,26 @@ DolphinViewContainer::DolphinViewContainer(const QUrl &url, QWidget *parent)
+     {
+         ViewProperties props(url);
+         props.setAutoSaveEnabled(false);
+-        const auto mode = props.viewMode();
++        auto mode = props.viewMode();
++        bool forceVisualPreviews = false;
++        if (url.scheme() == QLatin1String("aisearch")) {
++            const QString kind = QUrlQuery(url).queryItemValue(QStringLiteral("kind"), QUrl::FullyDecoded).trimmed().toLower();
++            if (kind == QLatin1String("photo") || kind == QLatin1String("infographic") || kind == QLatin1String("video")
++                || kind == QLatin1String("screenshot")) {
++                if (mode != DolphinView::ColumnsView) {
++                    mode = DolphinView::IconsView;
++                    forceVisualPreviews = true;
++                }
++            }
++        }
+         if (mode == DolphinView::ColumnsView) {
+             m_view = new DolphinColumnsView(url, this, mode);
+         } else {
+             m_view = new DolphinView(url, this, mode);
+         }
++        if (forceVisualPreviews && !m_view->previewsShown()) {
++            m_view->setPreviewsShown(true);
++        }
+     }
+     connect(m_urlNavigator.get(), &DolphinUrlNavigator::urlChanged, this, &DolphinViewContainer::slotUrlNavigatorLocationChanged);
+     connect(m_urlNavigator.get(), &DolphinUrlNavigator::urlAboutToBeChanged, this, &DolphinViewContainer::slotUrlNavigatorLocationAboutToBeChanged);
+@@ -799,9 +813,9 @@ void DolphinViewContainer::updateStatusBar()
+ void DolphinViewContainer::slotDirectoryLoadingStarted()
+ {
+     if (isSearchUrl(url())) {
+-        // Search KIO-slaves usually don't provide any progress information. Give
+-        // a hint to the user that a searching is done:
+-        updateStatusBar();
++        // Search KIO-slaves usually don't provide any progress information.
++        // Clear any stale item count from the previous search tab while the new search runs.
++        m_statusBar->setDefaultText(QString());
+         m_statusBar->showProgress(i18nc("@info", "Searching…"), -1);
+     } else {
+         // Trigger an undetermined progress indication. The progress
+@@ -1001,6 +1015,12 @@ void DolphinViewContainer::showItemInfo(const KFileItem &item)
+         return;
+     }
+ 
++    const QString matchComment = item.entry().stringValue(KIO::UDSEntry::UDS_COMMENT);
++    if (url().scheme() == QLatin1String("aisearch") && !matchComment.isEmpty()) {
++        m_statusBar->setHoveredItemText(QStringLiteral("%1  —  %2").arg(matchComment, item.getStatusBarInfo()));
++        return;
++    }
++
+     if (hasStatusBarInfoCached(item)) {
+         m_statusBar->setHoveredItemText(item.getStatusBarInfo());
+         return;
+@@ -1081,11 +1101,40 @@ void DolphinViewContainer::slotUrlNavigatorLocationChanged(const QUrl &url)
+     }
+ 
+     if (KProtocolManager::supportsListing(url)) {
+-        if (isSearchUrl(url)) {
++        const QUrl prevUrl = m_view->url();
++        const bool wasSearch = isSearchUrl(prevUrl);
++        const bool nowSearch = isSearchUrl(url);
++
++        auto smartKindOf = [](const QUrl &u) -> QString {
++            if (u.scheme() != QLatin1String("aisearch")) {
++                return {};
++            }
++            return QUrlQuery(u).queryItemValue(QStringLiteral("kind"), QUrl::FullyDecoded).trimmed().toLower();
++        };
++        auto isVisualSmartKind = [](const QString &k) {
++            return k == QLatin1String("photo") || k == QLatin1String("infographic") || k == QLatin1String("video") || k == QLatin1String("screenshot");
++        };
++        const QString prevKind = smartKindOf(prevUrl);
++        const QString nextKind = smartKindOf(url);
++        const bool wantVisualSmartIcons = isVisualSmartKind(nextKind)
++            && (prevUrl.scheme() != QLatin1String("aisearch") || prevKind != nextKind || m_view->viewMode() != DolphinView::IconsView);
++        const bool leavingVisualSmart = isVisualSmartKind(prevKind) && url.scheme() == QLatin1String("aisearch") && !isVisualSmartKind(nextKind);
++
++        if (nowSearch) {
+             setSearchBarVisible(true);
+-        } else if (m_searchBar && m_searchBar->isSearchConfigured()) {
+-            // Hide the search bar because it shows an outdated search which the user does not care about anymore.
+-            setSearchBarVisible(false);
++            // Keep the location bar in non-editable breadcrumb title mode while searching
++            // so the user never sees a confusing second empty `aisearch:/` input box above Search::Bar.
++            if (m_urlNavigatorConnected && m_urlNavigatorConnected->isUrlEditable()) {
++                m_urlNavigatorConnected->setUrlEditable(false);
++            }
++        } else {
++            if (m_searchBar && m_searchBar->isSearchConfigured()) {
++                // Hide the search bar because it shows an outdated search which the user does not care about anymore.
++                setSearchBarVisible(false);
++            }
++            if (wasSearch && m_urlNavigatorConnected) {
++                m_urlNavigatorConnected->setUrlEditable(GeneralSettings::self()->editableUrl());
++            }
+         }
+ 
+         // A folder opens in the mode it was saved with. A folder that the columns view opened itself,
+@@ -1106,6 +1155,22 @@ void DolphinViewContainer::slotUrlNavigatorLocationChanged(const QUrl &url)
+         m_view->setUrl(url);
+         tryRestoreViewState();
+ 
++        // When entering visual categories (Photos / Graphics / Videos / Screenshots), default to Icons view with previews
++        // so images and videos are immediately browsable as thumbnails instead of tiny rows in Details list.
++        // When returning from visual categories to All, Audio, or Documents, switch back to Details view so document names, paths, and quotes are readable.
++        if (wantVisualSmartIcons && !qobject_cast<DolphinColumnsView *>(m_view)) {
++            if (m_view->viewMode() != DolphinView::IconsView) {
++                m_view->setViewMode(DolphinView::IconsView);
++            }
++            if (!m_view->previewsShown()) {
++                m_view->setPreviewsShown(true);
++            }
++        } else if (leavingVisualSmart && !qobject_cast<DolphinColumnsView *>(m_view)) {
++            if (m_view->viewMode() != DolphinView::DetailsView) {
++                m_view->setViewMode(DolphinView::DetailsView);
++            }
++        }
++
+         if (m_grabFocusOnUrlChange && isActive()) {
+             // When an URL has been entered, the view should get the focus.
+             // The focus must be requested asynchronously, as changing the URL might create
+diff --git a/src/kitemviews/kfileitemmodel.cpp b/src/kitemviews/kfileitemmodel.cpp
+index 7972fb7..1f2f7f3 100644
+--- a/src/kitemviews/kfileitemmodel.cpp
++++ b/src/kitemviews/kfileitemmodel.cpp
+@@ -2383,6 +2383,13 @@ SmallHash KFileItemModel::retrieveData(const KFileItem &item, const ItemData *pa
+         data.insert(sharedValue("group"), item.group());
+     }
+ 
++    if (m_requestRole[CommentRole] && directory().scheme() == QLatin1String("aisearch")) {
++        const QString matchComment = item.entry().stringValue(KIO::UDSEntry::UDS_COMMENT);
++        if (!matchComment.isEmpty()) {
++            data.insert(sharedValue("comment"), matchComment);
++        }
++    }
++
+     if (m_requestRole[DestinationRole]) {
+         QString destination = item.linkDest();
+         if (destination.isEmpty()) {
+@@ -2594,6 +2601,20 @@ int KFileItemModel::sortRoleCompare(const ItemData *a, const ItemData *b, const
+ 
+     switch (m_sortRole) {
+     case NameRole:
++        // For unified Smart Search (`aisearch:/`), preserve the relevance ranking emitted by the KIO worker
++        // (stored in UDS_EXTRA) under the default Name sort so the best matches always appear first.
++        if (directory().scheme() == QLatin1String("aisearch")) {
++            bool okA = false;
++            bool okB = false;
++            const int rankA = itemA.entry().stringValue(KIO::UDSEntry::UDS_EXTRA).toInt(&okA);
++            const int rankB = itemB.entry().stringValue(KIO::UDSEntry::UDS_EXTRA).toInt(&okB);
++            if (okA != okB) {
++                return okA ? -1 : +1;
++            }
++            if (okA && okB && rankA != rankB) {
++                return rankA < rankB ? -1 : +1;
++            }
++        }
+         // The name role is handled as default fallback after the switch
+         break;
+ 
+diff --git a/src/kitemviews/kfileitemmodelrolesupdater.cpp b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+index 83a7592..dc1c223 100644
+--- a/src/kitemviews/kfileitemmodelrolesupdater.cpp
++++ b/src/kitemviews/kfileitemmodelrolesupdater.cpp
+@@ -904,6 +904,13 @@ void KFileItemModelRolesUpdater::applyChangedBalooRolesForItem(const KFileItem &
+         data.insert(key, value);
+     }
+ 
++    if (m_model->directory().scheme() == QLatin1String("aisearch")) {
++        const QString matchComment = item.entry().stringValue(KIO::UDSEntry::UDS_COMMENT);
++        if (!matchComment.isEmpty()) {
++            data.insert("comment", matchComment);
++        }
++    }
++
+     const int index = m_model->index(item);
+     setModelData(index, data);
+ #else
+diff --git a/src/kitemviews/private/kbaloorolesprovider.cpp b/src/kitemviews/private/kbaloorolesprovider.cpp
+index adf9bf0..27968a2 100644
+--- a/src/kitemviews/private/kbaloorolesprovider.cpp
++++ b/src/kitemviews/private/kbaloorolesprovider.cpp
+@@ -170,7 +170,10 @@ SmallHash KBalooRolesProvider::roleValues(const Baloo::File &file, const QSet<QB
+         values.insert("rating", md.rating());
+     }
+     if (attributes & KFileMetaData::UserMetaData::Comment) {
+-        values.insert("comment", md.userComment());
++        const QString userComment = md.userComment();
++        if (!userComment.isEmpty()) {
++            values.insert("comment", userComment);
++        }
+     }
+     if (attributes & KFileMetaData::UserMetaData::OriginUrl) {
+         values.insert("originUrl", md.originUrl());
+diff --git a/src/search/bar.cpp b/src/search/bar.cpp
+index 7e31cb0..d09dcbe 100644
+--- a/src/search/bar.cpp
++++ b/src/search/bar.cpp
+@@ -19,8 +19,17 @@
+ #include <KLocalizedString>
+ 
+ #include <QApplication>
++#include <QButtonGroup>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCall>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QFrame>
+ #include <QHBoxLayout>
+ #include <QIcon>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QKeyEvent>
+ #include <QLineEdit>
+ #include <QMenu>
+@@ -38,7 +47,8 @@ namespace
+ bool isSearchConfigured(const std::shared_ptr<const DolphinQuery> &searchConfiguration)
+ {
+     return !searchConfiguration->searchTerm().isEmpty()
+-        || (searchConfiguration->searchTool() != SearchTool::Filenamesearch
++        || (searchConfiguration->searchTool() == SearchTool::SmartSearch && !searchConfiguration->visualKind().isEmpty())
++        || (searchConfiguration->searchTool() != SearchTool::Filenamesearch && searchConfiguration->searchTool() != SearchTool::SmartSearch
+             && (searchConfiguration->fileType() != KFileMetaData::Type::Empty || searchConfiguration->modifiedSinceDate().isValid()
+                 || searchConfiguration->minimumRating() > 0 || !searchConfiguration->requiredTags().isEmpty()));
+ };
+@@ -141,11 +151,84 @@ Bar::Bar(const std::shared_ptr<const DolphinQuery> &dolphinQuery, QWidget *paren
+     m_secondRowLayout->addWidget(m_fromHereButton);
+     m_secondRowLayout->addWidget(m_everywhereButton);
+ 
++    auto *kindButtonGroup = new QButtonGroup(this);
++    kindButtonGroup->setExclusive(true);
++
++    auto makeKindButton =
++        [this, contentsContainer, kindButtonGroup](const QString &label, const QString &iconName, const QString &kindKey, const QString &tooltip) {
++            auto *btn = new QToolButton(contentsContainer);
++            btn->setText(label);
++            if (!iconName.isEmpty()) {
++                btn->setIcon(QIcon::fromTheme(iconName));
++                btn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
++            }
++            btn->setAutoRaise(true);
++            btn->setCheckable(true);
++            btn->setToolTip(tooltip);
++            kindButtonGroup->addButton(btn);
++            connect(btn, &QToolButton::clicked, this, [this, kindKey]() {
++                if (m_searchConfiguration->searchTool() == SearchTool::SmartSearch && m_searchConfiguration->visualKind() == kindKey) {
++                    return;
++                }
++                DolphinQuery copy = *m_searchConfiguration;
++                copy.setSearchTool(SearchTool::SmartSearch);
++                copy.setVisualKind(kindKey);
++                slotConfigurationChanged(copy);
++            });
++            m_secondRowLayout->addWidget(btn);
++            return btn;
++        };
++
++    m_kindAllButton = makeKindButton(i18nc("@action:button unified search filter", "All"),
++                                     QStringLiteral("edit-find"),
++                                     QString(),
++                                     i18nc("@info:tooltip", "Show matching files, documents, photos, graphics, videos, and audio together."));
++    m_kindPhotoButton = makeKindButton(i18nc("@action:button visual search filter", "Photos"),
++                                       QStringLiteral("camera-photo-symbolic"),
++                                       QStringLiteral("photo"),
++                                       i18nc("@info:tooltip", "Show only real photographs matching your query."));
++    m_kindGraphicsButton = makeKindButton(i18nc("@action:button visual search filter", "Graphics"),
++                                          QStringLiteral("insert-image-symbolic"),
++                                          QStringLiteral("infographic"),
++                                          i18nc("@info:tooltip", "Show matching illustrations, diagrams, infographics, and slides."));
++    m_kindVideoButton = makeKindButton(i18nc("@action:button visual search filter", "Videos"),
++                                       QStringLiteral("video-x-generic-symbolic"),
++                                       QStringLiteral("video"),
++                                       i18nc("@info:tooltip", "Search inside videos by visual frames and spoken words."));
++    m_kindAudioButton = makeKindButton(i18nc("@action:button audio search filter", "Audio"),
++                                       QStringLiteral("audio-x-generic-symbolic"),
++                                       QStringLiteral("audio"),
++                                       i18nc("@info:tooltip", "Search spoken words inside audio and voice recordings."));
++    m_kindScreenshotButton = makeKindButton(i18nc("@action:button visual search filter", "Screenshots"),
++                                            QStringLiteral("computer-symbolic"),
++                                            QStringLiteral("screenshot"),
++                                            i18nc("@info:tooltip", "Show only desktop and application screenshots."));
++    m_kindDocumentButton = makeKindButton(i18nc("@action:button visual search filter", "Documents"),
++                                          QStringLiteral("text-x-generic"),
++                                          QStringLiteral("document"),
++                                          i18nc("@info:tooltip", "Show matching documents (PDF, office, text) and scanned document images."));
++
++    m_indexingStatusWidget = new KMessageWidget(contentsContainer);
++    m_indexingStatusWidget->setMessageType(KMessageWidget::Information);
++    m_indexingStatusWidget->setCloseButtonVisible(false);
++    // Keep the indexing banner compact on a single line so Pause sits inline on the right.
++    m_indexingStatusWidget->setWordWrap(false);
++    m_indexingStatusWidget->setContentsMargins(0, 0, 0, 0);
++    m_indexingStatusWidget->hide();
++    m_indexingPauseAction = new QAction(this);
++    connect(m_indexingPauseAction, &QAction::triggered, this, &Bar::slotToggleSmartIndexingPause);
++    m_indexingStatusWidget->addAction(m_indexingPauseAction);
++
+     m_topLayout = new QVBoxLayout(contentsContainer);
+     m_topLayout->setContentsMargins(Dolphin::LAYOUT_SPACING_SMALL, Dolphin::LAYOUT_SPACING_SMALL, Dolphin::LAYOUT_SPACING_SMALL, Dolphin::LAYOUT_SPACING_SMALL);
+     m_topLayout->setSpacing(Dolphin::LAYOUT_SPACING_SMALL);
+     m_topLayout->addLayout(firstRowLayout);
+     m_topLayout->addLayout(m_secondRowLayout);
++    m_topLayout->addWidget(m_indexingStatusWidget);
++
++    m_statusPollTimer = new QTimer(this);
++    m_statusPollTimer->setInterval(3000);
++    connect(m_statusPollTimer, &QTimer::timeout, this, &Bar::refreshSmartIndexingStatus);
+ 
+     setWhatsThis(xi18nc(
+         "@info:whatsthis search bar",
+@@ -191,12 +274,20 @@ void Bar::setVisible(bool visible, Animated animated, HideBehavior hideBehavior)
+ {
+     if (!visible) {
+         m_startSearchTimer->stop();
++        if (m_statusPollTimer) {
++            m_statusPollTimer->stop();
++        }
+         if (hideBehavior == HideBehavior::RestoreUrl) {
+             Q_EMIT urlChangeRequested(m_searchConfiguration->searchPath());
+         }
+         if (isAncestorOf(QApplication::focusWidget())) {
+             Q_EMIT focusViewRequest();
+         }
++    } else if (m_searchConfiguration->searchTool() == SearchTool::SmartSearch) {
++        refreshSmartIndexingStatus();
++        if (m_statusPollTimer) {
++            m_statusPollTimer->start();
++        }
+     }
+     AnimatedHeightWidget::setVisible(visible, animated);
+     Q_EMIT visibilityChanged(visible);
+@@ -207,17 +298,50 @@ void Bar::updateState(const std::shared_ptr<const DolphinQuery> &dolphinQuery)
+     const int cursorPosition = m_searchTermEditor->cursorPosition();
+     m_searchTermEditor->setText(dolphinQuery->searchTerm());
+     m_searchTermEditor->setCursorPosition(qMin(cursorPosition, dolphinQuery->searchTerm().length()));
+-    // When the Popup is closed users might not know whether they are searching in file names or contents. This can be problematic when users do not find a
+-    // file and then assume it doesn't exist. We consider searching for names matching the search term the default and only show a generic "Search…" text as
+-    // the placeholder then. But when names are not searched we change the placeholder message to make this clear.
+-    m_searchTermEditor->setPlaceholderText(dolphinQuery->searchTool() == SearchTool::Filenamesearch
+-                                                   && dolphinQuery->searchThrough() == SearchThrough::FileContents
+-                                               ? i18nc("@info:placeholder", "Search in file contents…")
+-                                               : i18n("Search…"));
++    if (dolphinQuery->searchTool() == SearchTool::SmartSearch) {
++        m_searchTermEditor->setPlaceholderText(i18nc("@info:placeholder", "Search files, documents, photos, videos, and audio…"));
++    } else {
++        m_searchTermEditor->setPlaceholderText(dolphinQuery->searchTool() == SearchTool::Filenamesearch
++                                                       && dolphinQuery->searchThrough() == SearchThrough::FileContents
++                                                   ? i18nc("@info:placeholder", "Search in file contents…")
++                                                   : i18n("Search…"));
++    }
+     m_saveSearchAction->setEnabled(::isSearchConfigured(dolphinQuery));
+     m_fromHereButton->setChecked(dolphinQuery->searchLocations() == SearchLocations::FromHere);
+     m_everywhereButton->setChecked(dolphinQuery->searchLocations() == SearchLocations::Everywhere);
+ 
++    const bool smartMode = (dolphinQuery->searchTool() == SearchTool::SmartSearch);
++    const QString vk = dolphinQuery->visualKind();
++    m_kindAllButton->setVisible(smartMode);
++    m_kindPhotoButton->setVisible(smartMode);
++    m_kindGraphicsButton->setVisible(smartMode);
++    m_kindVideoButton->setVisible(smartMode);
++    m_kindAudioButton->setVisible(smartMode);
++    m_kindScreenshotButton->setVisible(smartMode);
++    m_kindDocumentButton->setVisible(smartMode);
++    if (smartMode) {
++        m_kindAllButton->setChecked(vk.isEmpty());
++        m_kindPhotoButton->setChecked(vk == QLatin1String("photo"));
++        m_kindGraphicsButton->setChecked(vk == QLatin1String("infographic"));
++        m_kindVideoButton->setChecked(vk == QLatin1String("video"));
++        m_kindAudioButton->setChecked(vk == QLatin1String("audio"));
++        m_kindScreenshotButton->setChecked(vk == QLatin1String("screenshot"));
++        m_kindDocumentButton->setChecked(vk == QLatin1String("document"));
++        if (isVisible()) {
++            refreshSmartIndexingStatus();
++            if (m_statusPollTimer && !m_statusPollTimer->isActive()) {
++                m_statusPollTimer->start();
++            }
++        }
++    } else {
++        if (m_indexingStatusWidget && m_indexingStatusWidget->isVisible()) {
++            m_indexingStatusWidget->hide();
++        }
++        if (m_statusPollTimer) {
++            m_statusPollTimer->stop();
++        }
++    }
++
+     if (m_popup && m_popup->isVisible()) {
+         // The user actually sees the popup, so update it now! Normally the popup is only updated when Popup::aboutToShow() is emitted.
+         m_popup->updateStateToMatch(dolphinQuery);
+@@ -263,16 +387,19 @@ void Bar::updateState(const std::shared_ptr<const DolphinQuery> &dolphinQuery)
+     };
+ 
+     m_fileTypeSelectorChip = updateChip.template operator()<FileTypeSelector>(dolphinQuery->searchTool() != SearchTool::Filenamesearch
++                                                                                  && dolphinQuery->searchTool() != SearchTool::SmartSearch
+                                                                                   && dolphinQuery->fileType() != KFileMetaData::Type::Empty,
+                                                                               m_fileTypeSelectorChip);
+-    m_modifiedSinceDateSelectorChip =
+-        updateChip.template operator()<DateSelector>(dolphinQuery->searchTool() != SearchTool::Filenamesearch && dolphinQuery->modifiedSinceDate().isValid(),
+-                                                     m_modifiedSinceDateSelectorChip);
+-    m_minimumRatingSelectorChip =
+-        updateChip.template operator()<MinimumRatingSelector>(dolphinQuery->searchTool() != SearchTool::Filenamesearch && dolphinQuery->minimumRating() > 0,
+-                                                              m_minimumRatingSelectorChip);
++    m_modifiedSinceDateSelectorChip = updateChip.template operator()<DateSelector>(dolphinQuery->searchTool() != SearchTool::Filenamesearch
++                                                                                       && dolphinQuery->searchTool() != SearchTool::SmartSearch
++                                                                                       && dolphinQuery->modifiedSinceDate().isValid(),
++                                                                                   m_modifiedSinceDateSelectorChip);
++    m_minimumRatingSelectorChip = updateChip.template operator()<MinimumRatingSelector>(
++        dolphinQuery->searchTool() != SearchTool::Filenamesearch && dolphinQuery->searchTool() != SearchTool::SmartSearch && dolphinQuery->minimumRating() > 0,
++        m_minimumRatingSelectorChip);
+     m_requiredTagsSelectorChip =
+-        updateChip.template operator()<TagsSelector>(dolphinQuery->searchTool() != SearchTool::Filenamesearch && dolphinQuery->requiredTags().count(),
++        updateChip.template operator()<TagsSelector>(dolphinQuery->searchTool() != SearchTool::Filenamesearch
++                                                         && dolphinQuery->searchTool() != SearchTool::SmartSearch && dolphinQuery->requiredTags().count(),
+                                                      m_requiredTagsSelectorChip);
+ }
+ 
+@@ -355,5 +482,110 @@ QString Bar::queryTitle() const
+ 
+ int Bar::preferredHeight() const
+ {
+-    return m_secondRowLayout->geometry().y() + m_secondRowLayout->sizeHint().height() + Dolphin::LAYOUT_SPACING_SMALL;
++    int h = m_secondRowLayout->geometry().y() + m_secondRowLayout->sizeHint().height() + Dolphin::LAYOUT_SPACING_SMALL;
++    if (m_indexingStatusWidget && m_indexingStatusWidget->isVisible()) {
++        h += m_indexingStatusWidget->sizeHint().height() + Dolphin::LAYOUT_SPACING_SMALL;
++    }
++    return h;
++}
++
++void Bar::refreshSmartIndexingStatus()
++{
++    if (!m_indexingStatusWidget || m_searchConfiguration->searchTool() != SearchTool::SmartSearch) {
++        return;
++    }
++    QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.KdeVisualSearch1"),
++                                                      QStringLiteral("/org/kde/KdeVisualSearch1"),
++                                                      QStringLiteral("org.kde.KdeVisualSearch1"),
++                                                      QStringLiteral("StatusJson"));
++    QDBusPendingCall pcall = QDBusConnection::sessionBus().asyncCall(msg, 1500);
++    auto *watcher = new QDBusPendingCallWatcher(pcall, this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
++        w->deleteLater();
++        QDBusPendingReply<QString> rep = *w;
++        if (!rep.isValid() || m_searchConfiguration->searchTool() != SearchTool::SmartSearch) {
++            if (m_indexingStatusWidget->isVisible()) {
++                m_indexingStatusWidget->hide();
++                if (isVisible()) {
++                    AnimatedHeightWidget::setVisible(true, WithoutAnimation);
++                }
++            }
++            return;
++        }
++        const QJsonObject obj = QJsonDocument::fromJson(rep.value().toUtf8()).object();
++        const bool indexing = obj.value(QStringLiteral("indexing")).toBool();
++        const bool paused = obj.value(QStringLiteral("paused")).toBool();
++        const bool modelsMissing = obj.value(QStringLiteral("modelsMissing")).toBool();
++        const QString pauseReason = obj.value(QStringLiteral("pauseReason")).toString();
++        const qint64 indexedCount = obj.value(QStringLiteral("indexedCount")).toInteger();
++        const qint64 indexedVideos = obj.value(QStringLiteral("indexedVideos")).toInteger();
++        const qint64 indexedAudio = obj.value(QStringLiteral("indexedAudio")).toInteger();
++        const qint64 queueRemaining = obj.value(QStringLiteral("queueRemaining")).toInteger();
++        const qint64 indexedTotal = indexedCount + indexedVideos + indexedAudio;
++
++        m_smartIndexingPaused = paused;
++        bool shouldShow = false;
++
++        if (modelsMissing) {
++            m_indexingStatusWidget->setMessageType(KMessageWidget::Warning);
++            m_indexingStatusWidget->setText(i18nc("@info:status", "Smart search models are not installed yet."));
++            m_indexingPauseAction->setVisible(false);
++            shouldShow = true;
++        } else if (paused && pauseReason == QLatin1String("battery")) {
++            m_indexingStatusWidget->setMessageType(KMessageWidget::Information);
++            m_indexingStatusWidget->setText(i18nc("@info:status", "Indexing paused on battery (%1 ready)", indexedTotal));
++            m_indexingPauseAction->setVisible(true);
++            m_indexingPauseAction->setText(i18nc("@action:button", "Resume Now"));
++            m_indexingPauseAction->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-start")));
++            shouldShow = true;
++        } else if (paused && pauseReason == QLatin1String("power-saver")) {
++            m_indexingStatusWidget->setMessageType(KMessageWidget::Information);
++            m_indexingStatusWidget->setText(i18nc("@info:status", "Indexing paused in Power Saver mode (%1 ready)", indexedTotal));
++            m_indexingPauseAction->setVisible(true);
++            m_indexingPauseAction->setText(i18nc("@action:button", "Resume Now"));
++            m_indexingPauseAction->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-start")));
++            shouldShow = true;
++        } else if (paused) {
++            m_indexingStatusWidget->setMessageType(KMessageWidget::Information);
++            m_indexingStatusWidget->setText(i18nc("@info:status", "Indexing paused (%1 ready)", indexedTotal));
++            m_indexingPauseAction->setVisible(true);
++            m_indexingPauseAction->setText(i18nc("@action:button", "Resume"));
++            m_indexingPauseAction->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-start")));
++            shouldShow = true;
++        } else if (indexing && queueRemaining > 0) {
++            const qint64 total = indexedTotal + queueRemaining;
++            m_indexingStatusWidget->setMessageType(KMessageWidget::Information);
++            m_indexingStatusWidget->setText(i18nc("@info:status", "Indexing: %1 of %2…", indexedTotal, total));
++            m_indexingPauseAction->setVisible(true);
++            m_indexingPauseAction->setText(i18nc("@action:button", "Pause"));
++            m_indexingPauseAction->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-pause")));
++            shouldShow = true;
++        }
++
++        const bool wasVisible = m_indexingStatusWidget->isVisible();
++        m_indexingStatusWidget->setVisible(shouldShow);
++        if (m_statusPollTimer) {
++            if (shouldShow && isVisible()) {
++                if (!m_statusPollTimer->isActive()) {
++                    m_statusPollTimer->start();
++                }
++            } else {
++                m_statusPollTimer->stop();
++            }
++        }
++        if (wasVisible != shouldShow && isVisible()) {
++            AnimatedHeightWidget::setVisible(true, WithoutAnimation);
++        }
++    });
++}
++
++void Bar::slotToggleSmartIndexingPause()
++{
++    const QString method = m_smartIndexingPaused ? QStringLiteral("Resume") : QStringLiteral("Pause");
++    QDBusMessage msg = QDBusMessage::createMethodCall(QStringLiteral("org.kde.KdeVisualSearch1"),
++                                                      QStringLiteral("/org/kde/KdeVisualSearch1"),
++                                                      QStringLiteral("org.kde.KdeVisualSearch1"),
++                                                      method);
++    QDBusConnection::sessionBus().asyncCall(msg, 1500);
++    QTimer::singleShot(300, this, &Bar::refreshSmartIndexingStatus);
+ }
+diff --git a/src/search/bar.h b/src/search/bar.h
+index 1017d81..4e6b5a2 100644
+--- a/src/search/bar.h
++++ b/src/search/bar.h
+@@ -180,6 +180,10 @@ private Q_SLOTS:
+     /** Adds the current search as a link/favorite to the Places panel. */
+     void slotSaveSearch();
+ 
++    /** Asynchronously polls org.kde.KdeVisualSearch1.StatusJson() to show unobtrusive indexing/battery banners. */
++    void refreshSmartIndexingStatus();
++    void slotToggleSmartIndexingPause();
++
+ private:
+     /**
+      * This Search::Bar always represents a search configuration. This method takes a new @p dolphinQuery i.e. search configuration and updates itself and all
+@@ -208,6 +212,21 @@ private:
+     Chip<MinimumRatingSelector> *m_minimumRatingSelectorChip = nullptr;
+     Chip<TagsSelector> *m_requiredTagsSelectorChip = nullptr;
+ 
++    /// One-click visual category buttons shown in SmartSearch mode (replaces hidden `type:` CLI syntax).
++    QToolButton *m_kindAllButton = nullptr;
++    QToolButton *m_kindPhotoButton = nullptr;
++    QToolButton *m_kindGraphicsButton = nullptr;
++    QToolButton *m_kindVideoButton = nullptr;
++    QToolButton *m_kindAudioButton = nullptr;
++    QToolButton *m_kindScreenshotButton = nullptr;
++    QToolButton *m_kindDocumentButton = nullptr;
++
++    /// Unobtrusive indexing/battery status banner (visible only while indexing or paused).
++    KMessageWidget *m_indexingStatusWidget = nullptr;
++    QAction *m_indexingPauseAction = nullptr;
++    QTimer *m_statusPollTimer = nullptr;
++    bool m_smartIndexingPaused = false;
++
+     /// Starts a new search when the user has finished typing the search term.
+     QTimer *m_startSearchTimer = nullptr;
+ 
+diff --git a/src/search/barsecondrowflowlayout.cpp b/src/search/barsecondrowflowlayout.cpp
+index 3ef035f..b2a4dc1 100644
+--- a/src/search/barsecondrowflowlayout.cpp
++++ b/src/search/barsecondrowflowlayout.cpp
+@@ -97,31 +97,38 @@ void BarSecondRowFlowLayout::setGeometry(const QRect &rect)
+     // We want to align all further widgets the other way. We do this by first filling up the row like usual and then moving all widgets of the current row by
+     // the remaining space.
+     std::vector<QWidget *> currentRowWidgets;
++    int lastRowHeight = (searchLocationButtonsCount > 0 && itemAt(0)->widget()) ? itemAt(0)->widget()->height() : 0;
+     for (int i = searchLocationButtonsCount; i < count(); i++) {
+         QWidget *widget = itemAt(i)->widget();
++        if (!widget || widget->isHidden()) {
++            continue;
++        }
+         const int remainingSpace = rect.right() - x + spacing();
+         if (widget->sizeHint().width() < remainingSpace) {
+             QSize preferredSize = widget->sizeHint();
+             widget->setGeometry(isLeftToRight ? x : rect.right() - x - preferredSize.width(), y, preferredSize.width(), preferredSize.height());
+             x += widget->width() + spacing();
++            lastRowHeight = qMax(lastRowHeight, widget->height());
+             currentRowWidgets.push_back(widget);
+             continue;
+         }
+ 
+         // There is not enough space for the next widget. We need to open up a new row.
+         // Right align all the widgets of the previous row.
+-        for (QWidget *widget : std::as_const(currentRowWidgets)) {
+-            widget->setGeometry(widget->geometry().translated(isLeftToRight ? remainingSpace : -remainingSpace, 0));
++        for (QWidget *w : std::as_const(currentRowWidgets)) {
++            w->setGeometry(w->geometry().translated(isLeftToRight ? remainingSpace : -remainingSpace, 0));
+         }
+         currentRowWidgets.clear();
+ 
+         x = 0;
+-        y += itemAt(i - 1)->widget()->height() + spacing();
++        y += lastRowHeight + spacing();
++        lastRowHeight = 0;
+ 
+         QSize preferredSize = widget->sizeHint();
+         const int targetWidth = qMin(preferredSize.width(), rect.width());
+         widget->setGeometry(isLeftToRight ? x : rect.right() - x - targetWidth, y, targetWidth, preferredSize.height());
+         x += widget->width() + spacing();
++        lastRowHeight = widget->height();
+         currentRowWidgets.push_back(widget);
+     }
+ 
+diff --git a/src/search/dolphin_searchsettings.kcfg b/src/search/dolphin_searchsettings.kcfg
+index 59e6f58..6852e3d 100644
+--- a/src/search/dolphin_searchsettings.kcfg
++++ b/src/search/dolphin_searchsettings.kcfg
+@@ -18,5 +18,9 @@
+             <label>SearchTool</label>
+             <default>Filenamesearch</default>
+         </entry>
++        <entry name="SmartSearchAutoEnabled" type="Bool">
++            <label>SmartSearchAutoEnabled</label>
++            <default>true</default>
++        </entry>
+     </group>
+ </kcfg>
+diff --git a/src/search/dolphinquery.cpp b/src/search/dolphinquery.cpp
+index 7a17aee..80e0696 100644
+--- a/src/search/dolphinquery.cpp
++++ b/src/search/dolphinquery.cpp
+@@ -18,6 +18,8 @@
+ #include <KLocalizedString>
+ #include <KShell>
+ 
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QRegularExpression>
+ #include <QUrlQuery>
+ 
+@@ -28,6 +30,7 @@ bool Search::isSupportedSearchScheme(const QString &urlScheme)
+     static const QStringList supportedSchemes = {
+         QStringLiteral("filenamesearch"),
+         QStringLiteral("baloosearch"),
++        QStringLiteral("aisearch"),
+         QStringLiteral("tags"),
+     };
+ 
+@@ -36,6 +39,23 @@ bool Search::isSupportedSearchScheme(const QString &urlScheme)
+ 
+ bool g_testMode = false;
+ 
++bool Search::isSmartSearchAvailable()
++{
++    if (g_testMode) {
++        return false;
++    }
++    const QDBusConnection bus = QDBusConnection::sessionBus();
++    if (!bus.isConnected() || !bus.interface()) {
++        return false;
++    }
++    const QString svc = QStringLiteral("org.kde.KdeVisualSearch1");
++    if (bus.interface()->isServiceRegistered(svc).value()) {
++        return true;
++    }
++    const QDBusReply<QStringList> activatable = bus.interface()->activatableServiceNames();
++    return activatable.isValid() && activatable.value().contains(svc);
++}
++
+ bool Search::isIndexingEnabledIn(const QUrl &directory)
+ {
+     if (g_testMode) {
+@@ -122,6 +142,34 @@ Search::DolphinQuery::DolphinQuery(const QUrl &url, const QUrl &backupSearchPath
+     }
+ #endif
+ 
++    if (url.scheme() == QLatin1String("aisearch")) {
++        m_searchTool = SearchTool::SmartSearch;
++        const QUrlQuery uq(url);
++        if (uq.hasQueryItem(QStringLiteral("q")) || uq.hasQueryItem(QStringLiteral("kind")) || uq.hasQueryItem(QStringLiteral("folder"))
++            || uq.hasQueryItem(QStringLiteral("hybrid"))) {
++            m_searchTerm = uq.queryItemValue(QStringLiteral("q"), QUrl::FullyDecoded).simplified();
++            m_visualKind = uq.queryItemValue(QStringLiteral("kind"), QUrl::FullyDecoded).trimmed().toLower();
++            const QString folderStr = uq.queryItemValue(QStringLiteral("folder"), QUrl::FullyDecoded).trimmed();
++            if (!folderStr.isEmpty()) {
++                m_searchLocations = SearchLocations::FromHere;
++                m_searchPath = QUrl::fromLocalFile(folderStr);
++            } else {
++                m_searchLocations = SearchLocations::Everywhere;
++                m_searchPath = backupSearchPath;
++            }
++        } else {
++            QString path = url.path();
++            while (path.startsWith(QLatin1Char('/'))) {
++                path.remove(0, 1);
++            }
++            m_searchTerm = path.simplified();
++            m_visualKind.clear();
++            m_searchLocations = SearchLocations::Everywhere;
++            m_searchPath = backupSearchPath;
++        }
++        return;
++    }
++
+     if (url.scheme() == QLatin1String("tags")) {
+ #if HAVE_BALOO
+         m_searchTool = SearchTool::Baloo;
+@@ -156,6 +204,26 @@ QUrl DolphinQuery::toUrl() const
+ 
+     QUrl url;
+ 
++    /// Create unified Smart Search URL (`aisearch:/?q=...&hybrid=...&folder=...&kind=...&title=...`)
++    if (m_searchTool == SearchTool::SmartSearch) {
++        url.setScheme(QStringLiteral("aisearch"));
++        url.setPath(QStringLiteral("/"));
++
++        QUrlQuery uq;
++        uq.addQueryItem(QStringLiteral("q"), QString::fromUtf8(QUrl::toPercentEncoding(m_searchTerm)));
++        // Unified mode (files + OCR text + visual photos) when no specific image kind is selected.
++        uq.addQueryItem(QStringLiteral("hybrid"), m_visualKind.isEmpty() ? QStringLiteral("1") : QStringLiteral("0"));
++        if (!m_visualKind.isEmpty()) {
++            uq.addQueryItem(QStringLiteral("kind"), QString::fromUtf8(QUrl::toPercentEncoding(m_visualKind)));
++        }
++        if (m_searchLocations == SearchLocations::FromHere && m_searchPath.isValid() && m_searchPath.isLocalFile()) {
++            uq.addQueryItem(QStringLiteral("folder"), QString::fromUtf8(QUrl::toPercentEncoding(m_searchPath.toLocalFile())));
++        }
++        uq.addQueryItem(QStringLiteral("title"), QString::fromUtf8(QUrl::toPercentEncoding(title())));
++        url.setQuery(uq);
++        return url;
++    }
++
+ #if HAVE_BALOO
+     /// Create Baloo search URL
+     if (m_searchTool == SearchTool::Baloo) {
+@@ -244,6 +312,12 @@ void DolphinQuery::setSearchThrough(SearchThrough searchThrough)
+ 
+ void DolphinQuery::switchToPreferredSearchTool()
+ {
++    const bool isLocalTarget = (m_searchLocations == SearchLocations::Everywhere) || (m_searchPath.isValid() && m_searchPath.isLocalFile());
++    if (isLocalTarget && isSmartSearchAvailable()
++        && (SearchSettings::searchTool() == QLatin1String("SmartSearch") || SearchSettings::smartSearchAutoEnabled())) {
++        m_searchTool = SearchTool::SmartSearch;
++        return;
++    }
+     const bool isIndexingEnabledInCurrentSearchLocation = m_searchLocations == SearchLocations::Everywhere || isIndexingEnabledIn(m_searchPath);
+     const bool searchThroughFileContentsWithoutIndexing = m_searchThrough == SearchThrough::FileContents && !isContentIndexingEnabled();
+     if (!isIndexingEnabledInCurrentSearchLocation || searchThroughFileContentsWithoutIndexing) {
+@@ -336,6 +410,28 @@ void DolphinQuery::initializeFromBalooQuery(const Baloo::Query &balooQuery, cons
+ 
+ QString DolphinQuery::title() const
+ {
++    auto visualKindTitle = [this]() -> QString {
++        if (m_visualKind == QLatin1String("photo")) {
++            return i18nc("@title:kind", "Photos");
++        }
++        if (m_visualKind == QLatin1String("infographic")) {
++            return i18nc("@title:kind", "Graphics");
++        }
++        if (m_visualKind == QLatin1String("video")) {
++            return i18nc("@title:kind", "Videos");
++        }
++        if (m_visualKind == QLatin1String("audio")) {
++            return i18nc("@title:kind", "Audio");
++        }
++        if (m_visualKind == QLatin1String("screenshot")) {
++            return i18nc("@title:kind", "Screenshots");
++        }
++        if (m_visualKind == QLatin1String("document")) {
++            return i18nc("@title:kind", "Documents");
++        }
++        return QString();
++    };
++
+     if (m_searchLocations == SearchLocations::FromHere) {
+         QString prettySearchLocation;
+         KFilePlacesModel *placesModel = DolphinPlacesModelSingleton::instance().placesModel();
+@@ -353,6 +449,22 @@ QString DolphinQuery::title() const
+             }
+         }
+ 
++        if (m_searchTool == SearchTool::SmartSearch) {
++            const QString kindLabel = visualKindTitle();
++            if (!m_searchTerm.isEmpty()) {
++                return kindLabel.isEmpty()
++                    ? i18nc("@title of a search results page. %1 is query, %2 is folder", "Search results for “%1” in %2", m_searchTerm, prettySearchLocation)
++                    : i18nc("@title of a search results page. %1 is visual kind, %2 is query, %3 is folder",
++                            "%1 matching “%2” in %3",
++                            kindLabel,
++                            m_searchTerm,
++                            prettySearchLocation);
++            }
++            if (!kindLabel.isEmpty()) {
++                return i18nc("@title of a search results page. %1 is visual kind, %2 is folder", "%1 in %2", kindLabel, prettySearchLocation);
++            }
++        }
++
+         // A great title clearly identifies a search results page among many tabs, windows, or links in the Places panel.
+         // Using the search term is phenomenal for this because the user has typed this very specific string with a clear intention, so we definitely want to
+         // reuse the search term in the title if possible.
+@@ -395,6 +507,16 @@ QString DolphinQuery::title() const
+     }
+ 
+     Q_ASSERT(m_searchLocations == SearchLocations::Everywhere);
++    if (m_searchTool == SearchTool::SmartSearch) {
++        const QString kindLabel = visualKindTitle();
++        if (!m_searchTerm.isEmpty()) {
++            return kindLabel.isEmpty() ? i18nc("@title of a search results page. %1 is query", "Search results for “%1”", m_searchTerm)
++                                       : i18nc("@title of a search results page. %1 is visual kind, %2 is query", "%1 matching “%2”", kindLabel, m_searchTerm);
++        }
++        if (!kindLabel.isEmpty()) {
++            return kindLabel;
++        }
++    }
+     // A great title clearly identifies a search results page among many tabs, windows, or links in the Places panel.
+     // Using the search term is phenomenal for this because the user has typed this very specific string with a clear intention, so we definitely want to reuse
+     // the search term in the title if possible.
+diff --git a/src/search/dolphinquery.h b/src/search/dolphinquery.h
+index 170211b..6d67a2e 100644
+--- a/src/search/dolphinquery.h
++++ b/src/search/dolphinquery.h
+@@ -47,8 +47,12 @@ enum class SearchTool {
+ #if HAVE_BALOO
+     Baloo,
+ #endif
++    SmartSearch, // Unified local search: file names, document/OCR text, and semantic image content (aisearch:/).
+ };
+ 
++/** @returns whether the local Smart Search D-Bus service (org.kde.KdeVisualSearch1) is currently available. */
++bool isSmartSearchAvailable();
++
+ /** @returns whether Baloo is configured to have indexed the @p directory. */
+ bool isIndexingEnabledIn(const QUrl &directory);
+ 
+@@ -221,6 +225,19 @@ public:
+         return m_requiredTags;
+     };
+ 
++    /**
++     * Sets an optional visual content filter for SmartSearch ("", "photo", "video", "infographic", "screenshot", "document").
++     */
++    inline void setVisualKind(const QString &visualKind)
++    {
++        m_visualKind = visualKind;
++    };
++    /** @returns the visual kind filter (empty means unified files + text + all visual types). */
++    inline QString visualKind() const
++    {
++        return m_visualKind;
++    };
++
+     bool operator==(const DolphinQuery &) const = default;
+ 
+     /**
+@@ -261,6 +278,8 @@ private:
+ #endif
+ 
+     QString m_searchTerm;
++    /** Visual category filter for SmartSearch ("", "photo", "video", "infographic", "screenshot", "document"). */
++    QString m_visualKind;
+     /** Specifies which file type all search results should have. "Empty" means there is no restriction on file type. */
+     KFileMetaData::Type::Type m_fileType = KFileMetaData::Type::Empty;
+ 
+diff --git a/src/search/popup.cpp b/src/search/popup.cpp
+index 66dc4f7..7f62fd3 100644
+--- a/src/search/popup.cpp
++++ b/src/search/popup.cpp
+@@ -53,6 +53,12 @@ QString Search::balooUiName()
+     return i18n("File Indexing");
+ };
+ 
++QString Search::smartSearchUiName()
++{
++    // i18n: Localized name for unified local search (filenames, document text, photos, and videos). Sentence case matches "Simple search".
++    return i18n("Smart search (files, text, photos, videos)");
++};
++
+ Popup::Popup(std::shared_ptr<const DolphinQuery> dolphinQuery, QWidget *parent)
+     : WidgetMenu{parent}
+     , UpdatableStateInterface{std::move(dolphinQuery)}
+@@ -120,6 +126,7 @@ QWidget *Popup::init()
+             return; // Already selected.
+         }
+         SearchSettings::setSearchTool(QStringLiteral("Filenamesearch"));
++        SearchSettings::setSmartSearchAutoEnabled(false);
+         SearchSettings::self()->save();
+         DolphinQuery searchConfigurationCopy = *m_searchConfiguration;
+         searchConfigurationCopy.setSearchTool(SearchTool::Filenamesearch);
+@@ -153,6 +160,7 @@ QWidget *Popup::init()
+             return; // Already selected.
+         }
+         SearchSettings::setSearchTool(QStringLiteral("Baloo"));
++        SearchSettings::setSmartSearchAutoEnabled(false);
+         SearchSettings::self()->save();
+         DolphinQuery searchConfigurationCopy = *m_searchConfiguration;
+         searchConfigurationCopy.setSearchTool(SearchTool::Baloo);
+@@ -190,9 +198,61 @@ QWidget *Popup::init()
+     balooRowLayout->addStretch(); // for left-alignment
+     verticalMainLayout->addLayout(balooRowLayout);
+ 
++    /// Initialize the Smart Search (unified files + OCR + visual photo search) row.
++    m_smartSearchRadioButton = new QRadioButton{smartSearchUiName(), containerWidget};
++    connect(m_smartSearchRadioButton, &QAbstractButton::clicked, this, [this]() {
++        if (m_searchConfiguration->searchTool() == SearchTool::SmartSearch) {
++            return;
++        }
++        SearchSettings::setSearchTool(QStringLiteral("SmartSearch"));
++        SearchSettings::setSmartSearchAutoEnabled(true);
++        SearchSettings::self()->save();
++        DolphinQuery searchConfigurationCopy = *m_searchConfiguration;
++        searchConfigurationCopy.setSearchTool(SearchTool::SmartSearch);
++        Q_EMIT configurationChanged(std::move(searchConfigurationCopy));
++    });
++
++    m_smartSearchContextualHelpButton = new KContextualHelpButton(
++        xi18nc("@info about unified smart search",
++               "<para><application>%1</application> searches in one field across file names, document contents, recognized text inside scans (OCR), photos, "
++               "and video frames and spoken words (for example “temple”, “fire extinguisher”, or “receipt”).</para>"
++               "<para>Everything runs locally on your device. System caches, build directories, and 3D textures are skipped automatically, and background "
++               "indexing pauses automatically on battery power.</para>",
++               smartSearchUiName()),
++        m_smartSearchRadioButton,
++        containerWidget);
++
++    auto smartSearchSettingsButton = new QToolButton{containerWidget};
++    smartSearchSettingsButton->setText(i18nc("@action:button", "Configure Smart Search…"));
++    smartSearchSettingsButton->setIcon(QIcon::fromTheme(QStringLiteral("configure")));
++    smartSearchSettingsButton->setToolTip(smartSearchSettingsButton->text());
++    smartSearchSettingsButton->setToolButtonStyle(Qt::ToolButtonIconOnly);
++    smartSearchSettingsButton->setAutoRaise(true);
++    smartSearchSettingsButton->setFixedHeight(m_smartSearchRadioButton->sizeHint().height());
++    connect(smartSearchSettingsButton, &QToolButton::clicked, this, [containerWidget] {
++        constexpr auto systemSettings = "systemsettings";
++        KIO::CommandLauncherJob *openSmartSettingsJob;
++        if (KService::serviceByDesktopName(systemSettings)) {
++            openSmartSettingsJob = new KIO::CommandLauncherJob(systemSettings, {QStringLiteral("kcm_smartsearch")}, containerWidget);
++            openSmartSettingsJob->setDesktopName(systemSettings);
++        } else {
++            openSmartSettingsJob = new KIO::CommandLauncherJob(QStringLiteral("kcmshell6"), {QStringLiteral("kcm_smartsearch")}, containerWidget);
++        }
++        openSmartSettingsJob->setUiDelegate(new KDialogJobUiDelegate(KJobUiDelegate::AutoHandlingEnabled, containerWidget));
++        openSmartSettingsJob->start();
++    });
++
++    auto smartSearchRowLayout = new QHBoxLayout;
++    smartSearchRowLayout->addWidget(m_smartSearchRadioButton);
++    smartSearchRowLayout->addWidget(m_smartSearchContextualHelpButton);
++    smartSearchRowLayout->addWidget(smartSearchSettingsButton);
++    smartSearchRowLayout->addStretch();
++    verticalMainLayout->addLayout(smartSearchRowLayout);
++
+     auto searchUsingButtonGroup = new QButtonGroup{this};
+     searchUsingButtonGroup->addButton(m_filenamesearchRadioButton);
+     searchUsingButtonGroup->addButton(m_balooRadioButton);
++    searchUsingButtonGroup->addButton(m_smartSearchRadioButton);
+ 
+     verticalMainLayout->addSpacing(Dolphin::VERTICAL_SPACER_HEIGHT);
+ 
+@@ -262,6 +322,9 @@ QWidget *Popup::init()
+ 
+ void Popup::updateState(const std::shared_ptr<const DolphinQuery> &dolphinQuery)
+ {
++    const bool isSmart = (dolphinQuery->searchTool() == SearchTool::SmartSearch);
++    m_searchInFileNamesRadioButton->setEnabled(!isSmart);
++    m_searchInFileContentsRadioButton->setEnabled(!isSmart);
+     m_searchInFileNamesRadioButton->setChecked(dolphinQuery->searchThrough() == SearchThrough::FileNames);
+     m_searchInFileContentsRadioButton->setChecked(dolphinQuery->searchThrough() == SearchThrough::FileContents);
+ 
+@@ -301,7 +364,16 @@ void Popup::updateState(const std::shared_ptr<const DolphinQuery> &dolphinQuery)
+             balooUiName()));
+ 
+     m_balooRadioButton->setChecked(dolphinQuery->searchTool() == SearchTool::Baloo);
+-    m_balooRadioButton->setChecked(false);
++    if (m_smartSearchRadioButton) {
++        const bool smartAvail = isSmartSearchAvailable();
++        m_smartSearchRadioButton->setEnabled(smartAvail || dolphinQuery->searchTool() == SearchTool::SmartSearch);
++        m_smartSearchRadioButton->setChecked(dolphinQuery->searchTool() == SearchTool::SmartSearch);
++        if (!smartAvail) {
++            m_smartSearchRadioButton->setToolTip(i18nc("@info:tooltip", "The local Smart Search service is currently not running."));
++        } else {
++            m_smartSearchRadioButton->setToolTip(QString());
++        }
++    }
+ 
+     if (m_balooRadioButton->isChecked()) {
+         m_searchInFileContentsRadioButton->setText(i18nc("@option:radio Search in:", "File names and contents"));
+diff --git a/src/search/popup.h b/src/search/popup.h
+index 5ebcc51..d0337fc 100644
+--- a/src/search/popup.h
++++ b/src/search/popup.h
+@@ -33,6 +33,9 @@ QString filenamesearchUiName();
+ /** @returns the localized name for the Baloo search tool for use in user interfaces. */
+ QString balooUiName();
+ 
++/** @returns the localized name for the unified Smart Search tool for use in user interfaces. */
++QString smartSearchUiName();
++
+ /**
+  * This object contains most of the UI to set the search configuration.
+  */
+@@ -80,6 +83,8 @@ private:
+     KContextualHelpButton *m_filenamesearchContextualHelpButton = nullptr;
+     QRadioButton *m_balooRadioButton = nullptr;
+     KContextualHelpButton *m_balooContextualHelpButton = nullptr;
++    QRadioButton *m_smartSearchRadioButton = nullptr;
++    KContextualHelpButton *m_smartSearchContextualHelpButton = nullptr;
+     /** A container widget for easy showing/hiding of all selectors. */
+     QWidget *m_selectorsLayoutWidget = nullptr;
+     /** Allows to set the file type each search result is expected to have. */
+diff --git a/src/tests/dolphinquerytest.cpp b/src/tests/dolphinquerytest.cpp
+index dd4109f..96a1196 100644
+--- a/src/tests/dolphinquerytest.cpp
++++ b/src/tests/dolphinquerytest.cpp
+@@ -329,6 +329,29 @@ void DolphinQueryTest::testExportImport()
+     QVERIFY(query.modifiedSinceDate() == modifiedDate);
+     QVERIFY(query.minimumRating() == 4);
+ #endif
++
++    // Verify unified SmartSearch (`aisearch:/`) round-trip with Unicode query, folder scoping, and visualKind.
++    Search::DolphinQuery smartQuery(searchPath1, searchPath1);
++    smartQuery.setSearchTool(Search::SearchTool::SmartSearch);
++    smartQuery.setSearchLocations(Search::SearchLocations::Everywhere);
++    smartQuery.setSearchTerm(QStringLiteral("храм"));
++    smartQuery.setVisualKind(QStringLiteral("photo"));
++    const QUrl smartUrl = smartQuery.toUrl();
++    QCOMPARE(smartUrl.scheme(), QStringLiteral("aisearch"));
++    const Search::DolphinQuery smartRoundTrip(smartUrl, searchPath1);
++    QCOMPARE(smartRoundTrip.searchTool(), Search::SearchTool::SmartSearch);
++    QCOMPARE(smartRoundTrip.searchLocations(), Search::SearchLocations::Everywhere);
++    QCOMPARE(smartRoundTrip.searchTerm(), QStringLiteral("храм"));
++    QCOMPARE(smartRoundTrip.visualKind(), QStringLiteral("photo"));
++
++    smartQuery.setSearchLocations(Search::SearchLocations::FromHere);
++    smartQuery.setVisualKind(QString());
++    const Search::DolphinQuery localRoundTrip(smartQuery.toUrl(), QUrl{});
++    QCOMPARE(localRoundTrip.searchTool(), Search::SearchTool::SmartSearch);
++    QCOMPARE(localRoundTrip.searchLocations(), Search::SearchLocations::FromHere);
++    QCOMPARE(localRoundTrip.searchPath(), searchPath1);
++    QCOMPARE(localRoundTrip.searchTerm(), QStringLiteral("храм"));
++    QCOMPARE(localRoundTrip.visualKind(), QString());
+ }
+ 
+ QTEST_MAIN(DolphinQueryTest)
+diff --git a/src/views/dolphinview.cpp b/src/views/dolphinview.cpp
+index a034adf..90aea9c 100644
+--- a/src/views/dolphinview.cpp
++++ b/src/views/dolphinview.cpp
+@@ -70,6 +70,7 @@
+ #include <QApplication>
+ #include <QClipboard>
+ #include <QDropEvent>
++#include <QUrlQuery>
+ #if KIO_VERSION < QT_VERSION_CHECK(6, 31, 0)
+ #include <QFile>
+ #endif
+@@ -2679,7 +2680,16 @@ void DolphinView::applyViewProperties(const ViewProperties &props)
+         Q_EMIT sortHiddenLastChanged(sortHiddenLast);
+     }
+ 
+-    const QList<QByteArray> visibleRoles = props.visibleRoles();
++    QList<QByteArray> visibleRoles = props.visibleRoles();
++    if (m_url.scheme() == QLatin1String("aisearch")) {
++        const QString kind = QUrlQuery(m_url).queryItemValue(QStringLiteral("kind"), QUrl::FullyDecoded).trimmed().toLower();
++        const bool showMatchComment = (kind == QLatin1String("video") || kind == QLatin1String("audio") || kind.isEmpty());
++        if (showMatchComment && !visibleRoles.contains("comment")) {
++            visibleRoles.append("comment");
++        } else if (!showMatchComment) {
++            visibleRoles.removeAll("comment");
++        }
++    }
+     if (visibleRoles != m_visibleRoles) {
+         const QList<QByteArray> previousVisibleRoles = m_visibleRoles;
+         m_visibleRoles = visibleRoles;
+-- 
+2.98.0
+
