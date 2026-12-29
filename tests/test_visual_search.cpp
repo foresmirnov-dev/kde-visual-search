@@ -4,9 +4,12 @@
 */
 
 #include "bpe_tokenizer.h"
+#include "exif_classifier.h"
 #include "folder_advisor.h"
 #include "siglip_engine.h"
 #include "vector_store.h"
+
+#include <QProcess>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -188,7 +191,80 @@ int main(int argc, char **argv)
     require(!store.lookupByHash(uiHash, uiFi.size()).has_value(), "markSkipped must clear hash cache");
     std::cout << "[6] Grayscale8 safety, type:all/-minus shared search, and markSkipped cache sync passed\n";
 
+    // [7] Verify leading '▁' Russian BPE whole-word tokenization (regression for "храм" / "церковь")
+    const auto idsHram = tok.encode(QStringLiteral("храм"));
+    const auto idsChurch = tok.encode(QStringLiteral("церковь"));
+    require(idsHram[0] == 200955 && idsHram[1] == 1, "Expected single whole-word token ▁храм (200955)");
+    require(idsChurch[0] == 193372 && idsChurch[1] == 1, "Expected single whole-word token ▁церковь (193372)");
+
+    // [8] Verify EXIF/metadata classifier (screenshot filename + corrupt file safety)
+    const QString shotPath = tmp.filePath(QStringLiteral("Screenshot_20261229_220000.png"));
+    saveDummy(shotPath, Qt::darkGray);
+    require(classifyImageByMetadata(shotPath) == PhotoKind::Screenshot, "Screenshot filename detection failed");
+
+    const QString corruptPath = tmp.filePath(QStringLiteral("corrupt_zero.jpg"));
+    {
+        QFile cf(corruptPath);
+        require(cf.open(QIODevice::WriteOnly), "Failed creating corrupt file");
+        cf.write("NOT A REAL JPEG GARBAGE DATA \xFF\xD8\x00\x01");
+    }
+    require(!classifyImageByMetadata(corruptPath).has_value(), "Corrupt file must not crash EXIF classifier");
+
+    // [9] Verify near-duplicate collapsing + folder scoping (`Here`) + `similar` lookup
+    const QString dirA = tmp.filePath(QStringLiteral("folder_a"));
+    const QString dirB = tmp.filePath(QStringLiteral("folder_b"));
+    QDir().mkpath(dirA);
+    QDir().mkpath(dirB);
+    const QString pA1 = dirA + QStringLiteral("/photo_a1.jpg");
+    const QString pA2 = dirA + QStringLiteral("/photo_a2_dup.jpg");
+    const QString pB1 = dirB + QStringLiteral("/photo_b1.jpg");
+    require(store.upsertFloat(PhotoMeta{pA1, 100, 1000, 640, 480, PhotoKind::Photo, QStringLiteral("h1")}, *embUi, engine.modelName()), "upsert pA1");
+    require(store.upsertFloat(PhotoMeta{pA2, 101, 1000, 640, 480, PhotoKind::Photo, QStringLiteral("h2")}, *embUi, engine.modelName()), "upsert pA2");
+    require(store.upsertFloat(PhotoMeta{pB1, 102, 1000, 640, 480, PhotoKind::Photo, QStringLiteral("h3")}, *embGray, engine.modelName()), "upsert pB1");
+
+    SearchOptions dupOpts;
+    dupOpts.floorScore = 0.0f;
+    dupOpts.collapseNearDuplicates = true;
+    const auto dedupHits = store.search(*embUi, dupOpts);
+    require(dedupHits.size() == 1, "Expected near-duplicate pA2 to collapse under pA1");
+
+    SearchOptions folderOpts;
+    folderOpts.floorScore = -1.0f;
+    folderOpts.folderPrefix = dirB;
+    const auto scopedHits = store.search(*embGray, folderOpts);
+    require(scopedHits.size() == 1 && scopedHits[0].meta.path == pB1, "Folder scoping (`Here`) failed");
+
+    const auto storedQ = store.lookupEmbeddingByPath(pA1);
+    require(storedQ.has_value(), "lookupEmbeddingByPath failed");
+    SearchOptions simOpts;
+    simOpts.floorScore = 0.5f;
+    simOpts.excludePath = pA1;
+    simOpts.collapseNearDuplicates = false;
+    const auto simHits = store.searchQuantized(*storedQ, simOpts);
+    require(simHits.size() == 1 && simHits[0].meta.path == pA2, "Similar photo search failed");
+    std::cout << "[7-9] Leading ▁ Russian BPE, EXIF/corrupt safety, near-dup collapse, folder scoping & similar passed\n";
+
+    // [10] Verify isolated worker process end-to-end (valid image + corrupt file recovery)
+    const QString workerBin = QCoreApplication::applicationDirPath() + QStringLiteral("/kde-visual-search-worker");
+    if (QFileInfo::exists(workerBin)) {
+        QProcess wp;
+        wp.setProcessChannelMode(QProcess::SeparateChannels);
+        wp.start(workerBin, QStringList{});
+        require(wp.waitForStarted(5000), "Failed to start isolated worker");
+        const QByteArray payload =
+            QStringLiteral("{\"path\":\"%1\"}\n{\"path\":\"%2\"}\n{\"cmd\":\"quit\"}\n").arg(uiImgPath, corruptPath).toUtf8();
+        wp.write(payload);
+        wp.closeWriteChannel();
+        require(wp.waitForFinished(30000), "Isolated worker did not finish cleanly");
+        require(wp.exitCode() == 0, "Isolated worker exited non-zero");
+        const QList<QByteArray> lines = wp.readAllStandardOutput().trimmed().split('\n');
+        require(lines.size() == 2, "Expected 2 JSON lines from isolated worker");
+        require(lines[0].contains("\"ok\":true"), "Worker failed on valid image");
+        require(lines[1].contains("\"ok\":false"), "Worker should mark corrupt image as ok:false");
+        std::cout << "[10] Isolated worker end-to-end (valid + corrupt file) passed\n";
+    }
+
     engine.releaseAllSessions();
-    std::cout << "ALL KDE VISUAL SEARCH V2 TESTS PASSED!\n";
+    std::cout << "ALL KDE VISUAL SEARCH V4 TESTS PASSED!\n";
     return 0;
 }

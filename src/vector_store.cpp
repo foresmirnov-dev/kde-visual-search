@@ -273,19 +273,21 @@ bool VectorStore::upsert(const PhotoMeta &meta, const QuantizedEmbedding &qemb, 
         return false;
     }
 
-    const QByteArray utf8Path = meta.path.toUtf8();
-    const QByteArray utf8Hash = meta.hash.toUtf8();
+    PhotoMeta normMeta = meta;
+    normMeta.path = QDir::cleanPath(meta.path);
+    const QByteArray utf8Path = normMeta.path.toUtf8();
+    const QByteArray utf8Hash = normMeta.hash.toUtf8();
     const auto blob = serializeQuantized(qemb);
 
     sqlite3_bind_text(stmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, meta.mtime);
-    sqlite3_bind_int64(stmt, 3, meta.size);
-    sqlite3_bind_int(stmt, 4, meta.width);
-    sqlite3_bind_int(stmt, 5, meta.height);
+    sqlite3_bind_int64(stmt, 2, normMeta.mtime);
+    sqlite3_bind_int64(stmt, 3, normMeta.size);
+    sqlite3_bind_int(stmt, 4, normMeta.width);
+    sqlite3_bind_int(stmt, 5, normMeta.height);
     sqlite3_bind_text(stmt, 6, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
     sqlite3_bind_blob(stmt, 7, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 8, utf8Hash.constData(), utf8Hash.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 9, static_cast<int>(meta.kind));
+    sqlite3_bind_int(stmt, 9, static_cast<int>(normMeta.kind));
 
     const bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
     sqlite3_finalize(stmt);
@@ -304,16 +306,16 @@ bool VectorStore::upsert(const PhotoMeta &meta, const QuantizedEmbedding &qemb, 
                 m_hashToIdx.erase(hit);
             }
         }
-        m_meta[idx] = meta;
+        m_meta[idx] = normMeta;
         m_vectors[idx] = qemb;
     } else {
         idx = m_meta.size();
         m_pathToIdx[key] = idx;
-        m_meta.push_back(meta);
+        m_meta.push_back(normMeta);
         m_vectors.push_back(qemb);
     }
-    if (!meta.hash.isEmpty()) {
-        m_hashToIdx[hashSizeKey(meta.hash, meta.size)] = idx;
+    if (!normMeta.hash.isEmpty()) {
+        m_hashToIdx[hashSizeKey(normMeta.hash, normMeta.size)] = idx;
     }
     return true;
 }
@@ -485,6 +487,73 @@ std::size_t VectorStore::backfillUnknownKinds(const std::function<PhotoKind(cons
     return updated;
 }
 
+std::size_t VectorStore::refineKindsByMetadata(const std::function<std::optional<PhotoKind>(const QString &)> &metaClassifier)
+{
+    if (!metaClassifier) return 0;
+
+    std::vector<std::pair<std::string, std::pair<QString, PhotoKind>>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        snapshot.reserve(m_meta.size());
+        for (const auto &m : m_meta) {
+            snapshot.emplace_back(m.path.toUtf8().toStdString(), std::make_pair(m.path, m.kind));
+        }
+    }
+    if (snapshot.empty()) return 0;
+
+    std::vector<std::pair<std::string, PhotoKind>> updates;
+    for (const auto &[pathKey, info] : snapshot) {
+        if (const auto mk = metaClassifier(info.first); mk.has_value() && *mk != info.second) {
+            updates.emplace_back(pathKey, *mk);
+        }
+    }
+    if (updates.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return 0;
+    if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return 0;
+    }
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "UPDATE photos SET kind = ?1 WHERE path = ?2", -1, &stmt, nullptr) != SQLITE_OK) {
+        sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return 0;
+    }
+
+    std::size_t updated = 0;
+    bool allOk = true;
+    for (const auto &[pathKey, k] : updates) {
+        auto it = m_pathToIdx.find(pathKey);
+        if (it == m_pathToIdx.end()) continue;
+        sqlite3_reset(stmt);
+        sqlite3_bind_int(stmt, 1, static_cast<int>(k));
+        sqlite3_bind_text(stmt, 2, pathKey.data(), static_cast<int>(pathKey.size()), SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) {
+            allOk = false;
+            break;
+        }
+        m_meta[it->second].kind = k;
+        ++updated;
+    }
+    sqlite3_finalize(stmt);
+    if (!allOk || sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        loadCacheLocked();
+        return 0;
+    }
+    return updated;
+}
+
+std::optional<QuantizedEmbedding> VectorStore::lookupEmbeddingByPath(const QString &path) const
+{
+    const std::string key = QDir::cleanPath(path).toUtf8().toStdString();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (auto it = m_pathToIdx.find(key); it != m_pathToIdx.end()) {
+        return m_vectors[it->second];
+    }
+    return std::nullopt;
+}
+
 std::size_t VectorStore::pruneMissing(const QStringList &knownRoots)
 {
     // Protect unmounted/empty root directories AND never wipe entries belonging to external roots
@@ -515,6 +584,23 @@ std::size_t VectorStore::pruneMissing(const QStringList &knownRoots)
             }
             if (!QFileInfo::exists(m.path)) {
                 missing.push_back(m.path);
+            }
+        }
+        // Also prune deleted `status = 0` (m_skipped) entries under active roots so stale skips never accumulate.
+        for (const auto &[skipKey, _] : m_skipped) {
+            const QString sp = QString::fromUtf8(skipKey.data(), static_cast<qsizetype>(skipKey.size()));
+            if (!knownRoots.isEmpty()) {
+                bool underActiveRoot = false;
+                for (const QString &ar : activeRoots) {
+                    if (sp.startsWith(ar)) {
+                        underActiveRoot = true;
+                        break;
+                    }
+                }
+                if (!underActiveRoot) continue;
+            }
+            if (!QFileInfo::exists(sp)) {
+                missing.push_back(sp);
             }
         }
     }
@@ -632,11 +718,15 @@ bool VectorStore::hasNonNoiseInDir(const QString &dirPath) const
 
 std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const SearchOptions &opts) const
 {
+    return searchQuantized(QuantizedEmbedding::quantize(queryEmb), opts);
+}
+
+std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQuery, const SearchOptions &opts) const
+{
     std::lock_guard<std::mutex> lock(m_mutex);
     const std::size_t n = m_meta.size();
     if (n == 0 || opts.limit <= 0) return {};
 
-    const QuantizedEmbedding qQuery = QuantizedEmbedding::quantize(queryEmb);
     QStringList lowerTerms;
     lowerTerms.reserve(opts.lexicalTerms.size());
     for (const QString &t : opts.lexicalTerms) {
@@ -648,6 +738,7 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
         normFolder = QDir::cleanPath(normFolder);
         if (!normFolder.endsWith(QLatin1Char('/'))) normFolder.append(QLatin1Char('/'));
     }
+    const QString normExclude = opts.excludePath.isEmpty() ? QString() : QDir::cleanPath(opts.excludePath);
 
     std::vector<std::pair<float, std::size_t>> scored;
     scored.reserve(n);
@@ -655,6 +746,9 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
 
     for (std::size_t i = 0; i < n; ++i) {
         const PhotoMeta &m = m_meta[i];
+        if (!normExclude.isEmpty() && m.path == normExclude) {
+            continue;
+        }
         if (!normFolder.isEmpty() && !m.path.startsWith(normFolder)) {
             continue;
         }
@@ -698,14 +792,33 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
         filtered.emplace_back(finalScore, idx);
     }
 
-    const std::size_t k = std::min<std::size_t>(filtered.size(), static_cast<std::size_t>(opts.limit));
-    std::partial_sort(filtered.begin(), filtered.begin() + static_cast<std::ptrdiff_t>(k), filtered.end(),
+    // Sort enough candidates to allow collapsing near-duplicate copies/resized variants while still filling `opts.limit`.
+    const std::size_t limitSz = static_cast<std::size_t>(std::clamp(opts.limit, 1, 500));
+    const std::size_t wantSort = std::min<std::size_t>(
+        filtered.size(),
+        opts.collapseNearDuplicates ? std::min<std::size_t>(filtered.size(), limitSz * 8) : limitSz);
+    std::partial_sort(filtered.begin(), filtered.begin() + static_cast<std::ptrdiff_t>(wantSort), filtered.end(),
                       [](const auto &a, const auto &b) { return a.first > b.first; });
 
     std::vector<SearchHit> hits;
-    hits.reserve(k);
-    for (std::size_t i = 0; i < k; ++i) {
-        hits.push_back(SearchHit{m_meta[filtered[i].second], filtered[i].first});
+    hits.reserve(static_cast<std::size_t>(opts.limit));
+    std::vector<std::size_t> keptIndices;
+    keptIndices.reserve(static_cast<std::size_t>(opts.limit));
+
+    for (std::size_t i = 0; i < wantSort && static_cast<int>(hits.size()) < opts.limit; ++i) {
+        const std::size_t idx = filtered[i].second;
+        if (opts.collapseNearDuplicates) {
+            bool isDup = false;
+            for (std::size_t prevIdx : keptIndices) {
+                if (m_vectors[idx].dotWith(m_vectors[prevIdx]) >= 0.985f) {
+                    isDup = true;
+                    break;
+                }
+            }
+            if (isDup) continue;
+        }
+        keptIndices.push_back(idx);
+        hits.push_back(SearchHit{m_meta[idx], filtered[i].first});
     }
     return hits;
 }

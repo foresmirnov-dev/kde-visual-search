@@ -1,0 +1,16 @@
+{
+    "Categories": "Qt;KDE;X-KDE-settings-search;",
+    "KPlugin": {
+        "Description": "Configure local semantic photo search, OCR, and smart folder exclusions",
+        "FormFactors": [
+            "desktop",
+            "handset",
+            "tablet"
+        ],
+        "Icon": "edit-find",
+        "Name": "Smart Search (Photos & OCR)"
+    },
+    "X-KDE-Keywords": "search,smart search,photo search,visual search,ocr,siglip,baloo,dolphin,krunner,ai,indexing,npu",
+    "X-KDE-System-Settings-Parent-Category": "search",
+    "X-KDE-Weight": 55
+}

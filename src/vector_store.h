@@ -52,6 +52,10 @@ struct SearchOptions {
     QStringList lexicalTerms;
     /// Optional normalized directory prefix (e.g. "/home/user/Pictures/") for Dolphin "Here" scope.
     QString folderPrefix;
+    /// Optional path to exclude from results (e.g. the reference photo itself in `similar` search).
+    QString excludePath;
+    /// Collapse near-duplicate copies/resized variants (cosine >= 0.985) so burst shots don't flood top hits.
+    bool collapseNearDuplicates = true;
 };
 
 struct ParsedVisualQuery {
@@ -93,6 +97,12 @@ public:
     /// Retroactively classify any rows with kind == Unknown using already-stored embeddings (0 vision inference!).
     std::size_t backfillUnknownKinds(const std::function<PhotoKind(const QuantizedEmbedding &)> &classifier);
 
+    /// Upgrade PhotoKind using fast EXIF/XMP/filename metadata on already-indexed files (0 vision inference!).
+    std::size_t refineKindsByMetadata(const std::function<std::optional<PhotoKind>(const QString &)> &metaClassifier);
+
+    /// Lookup stored quantized vector for an already-indexed path (used by `similar` search).
+    std::optional<QuantizedEmbedding> lookupEmbeddingByPath(const QString &path) const;
+
     /// Compress legacy 3072-byte float32 rows to 772-byte int8 blobs and VACUUM SQLite.
     std::size_t compactLegacyFloatRows();
 
@@ -105,8 +115,9 @@ public:
     /// Returns true if any non-TextureNoise image is already indexed in the given directory.
     bool hasNonNoiseInDir(const QString &dirPath) const;
 
-    /// Fast quantized int32 dot-product search with adaptive cutoff, kind filter & lexical boost.
+    /// Fast quantized int32 dot-product search with adaptive cutoff, kind filter, near-dup collapse & lexical boost.
     std::vector<SearchHit> search(const Embedding &queryEmb, const SearchOptions &opts = {}) const;
+    std::vector<SearchHit> searchQuantized(const QuantizedEmbedding &qQuery, const SearchOptions &opts = {}) const;
 
     std::vector<PhotoMeta> recentPhotos(int limit = 60,
                                         bool includeNoise = false,

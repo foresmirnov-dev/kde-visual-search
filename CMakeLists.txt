@@ -16,12 +16,18 @@ find_package(KF6KIO REQUIRED)
 find_package(KF6I18n REQUIRED)
 find_package(KF6CoreAddons REQUIRED)
 find_package(KF6Baloo QUIET)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(EXIV2 IMPORTED_TARGET exiv2)
+endif()
 find_package(KdeInference REQUIRED)
 find_package(SQLite3 REQUIRED)
 
 add_library(kde_visual_search_core STATIC
     src/bpe_tokenizer.h
     src/bpe_tokenizer.cpp
+    src/exif_classifier.h
+    src/exif_classifier.cpp
     src/siglip_engine.h
     src/siglip_engine.cpp
     src/vector_store.h
@@ -36,6 +42,10 @@ target_link_libraries(kde_visual_search_core PUBLIC
     KdeInference::KdeInference
     SQLite3::SQLite3
 )
+if(EXIV2_FOUND)
+    target_compile_definitions(kde_visual_search_core PUBLIC HAVE_EXIV2=1)
+    target_link_libraries(kde_visual_search_core PUBLIC PkgConfig::EXIV2)
+endif()
 
 add_executable(kde-visual-searchd
     src/daemon_main.cpp
@@ -51,6 +61,17 @@ target_link_libraries(kde-visual-searchd PRIVATE
     kde_visual_search_core
     Qt6::DBus
     KF6::I18n
+    KF6::CoreAddons
+)
+
+add_executable(kde-visual-search-worker
+    src/worker_main.cpp
+)
+set_target_properties(kde-visual-search-worker PROPERTIES
+    INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}"
+)
+target_link_libraries(kde-visual-search-worker PRIVATE
+    kde_visual_search_core
 )
 
 add_executable(kde-visual-search
@@ -84,7 +105,7 @@ if(KF6Baloo_FOUND)
     target_link_libraries(kio_aisearch PRIVATE KF6::Baloo)
 endif()
 
-install(TARGETS kde-visual-searchd kde-visual-search
+install(TARGETS kde-visual-searchd kde-visual-search kde-visual-search-worker
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(TARGETS kio_aisearch
@@ -98,4 +119,9 @@ if(BUILD_TESTING)
     add_executable(test_visual_search tests/test_visual_search.cpp)
     target_link_libraries(test_visual_search PRIVATE kde_visual_search_core)
     add_test(NAME test_visual_search COMMAND test_visual_search)
+endif()
+
+find_package(KF6KCMUtils QUIET)
+if(KF6KCMUtils_FOUND)
+    add_subdirectory(kcm)
 endif()

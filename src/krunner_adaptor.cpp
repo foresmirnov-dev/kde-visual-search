@@ -174,9 +174,9 @@ RemoteMatches KRunnerAdaptor::Match(const QString &query)
     dolphinQu.setScheme(QStringLiteral("aisearch"));
     dolphinQu.setPath(QStringLiteral("/"));
     QUrlQuery dq;
-    dq.addQueryItem(QStringLiteral("q"), pq.term);
+    dq.addQueryItem(QStringLiteral("q"), QString::fromUtf8(QUrl::toPercentEncoding(pq.term)));
     dq.addQueryItem(QStringLiteral("hybrid"), QStringLiteral("0"));
-    dq.addQueryItem(QStringLiteral("title"), title);
+    dq.addQueryItem(QStringLiteral("title"), QString::fromUtf8(QUrl::toPercentEncoding(title)));
     dolphinQu.setQuery(dq);
     const QString dolphinUrl = dolphinQu.toString(QUrl::FullyEncoded);
     if (pq.explicitTrigger || hits.size() >= 2) {

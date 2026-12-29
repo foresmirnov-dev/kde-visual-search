@@ -84,8 +84,9 @@ int main(int argc, char **argv)
     QTimer::singleShot(1000, &service, [&service]() {
         service.startBackgroundIndexing();
     });
+    // Event-driven KDirWatch handles live file changes; periodic safety reconcile runs once per hour.
     QTimer periodic;
-    periodic.setInterval(5 * 60 * 1000);
+    periodic.setInterval(60 * 60 * 1000);
     QObject::connect(&periodic, &QTimer::timeout, &service, [&service]() {
         service.startBackgroundIndexing();
     });

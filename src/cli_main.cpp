@@ -31,10 +31,12 @@ void printUsage()
               << "Usage:\n"
               << "  kde-visual-search status\n"
               << "  kde-visual-search advisor [--apply-baloo]\n"
+              << "  kde-visual-search estimate [folder]\n"
+              << "  kde-visual-search similar <image-path> [--limit 15]\n"
               << "  kde-visual-search search <query> [--limit 20] [--min-score 0.045]\n"
               << "      Supports inline filters: type:photo | type:infographic | type:screenshot | type:document | type:all\n"
               << "      Supports negative terms: e.g. \"церковь -скриншот\"\n"
-              << "  kde-visual-search reindex\n"
+              << "  kde-visual-search pause | resume | reindex\n"
               << "  kde-visual-search index [folder1 folder2 ...]\n";
 }
 } // namespace
@@ -114,14 +116,68 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (cmd == QLatin1String("reindex")) {
+    if (cmd == QLatin1String("pause") || cmd == QLatin1String("resume") || cmd == QLatin1String("reindex")) {
         if (!iface.isValid()) {
             std::cerr << "Daemon org.kde.KdeVisualSearch1 is not running.\n";
             return 1;
         }
-        iface.call(QStringLiteral("Reindex"));
-        std::cout << "Background reindex triggered.\n";
+        if (cmd == QLatin1String("pause")) {
+            iface.call(QStringLiteral("Pause"));
+            std::cout << "Background indexing paused.\n";
+        } else if (cmd == QLatin1String("resume")) {
+            iface.call(QStringLiteral("Resume"));
+            std::cout << "Background indexing resumed.\n";
+        } else {
+            iface.call(QStringLiteral("Reindex"));
+            std::cout << "Background reindex triggered.\n";
+        }
         return 0;
+    }
+
+    if (cmd == QLatin1String("estimate")) {
+        const QString folder = (args.size() >= 3) ? args[2] : QString();
+        if (iface.isValid()) {
+            QDBusReply<QString> rep = iface.call(QStringLiteral("EstimateJson"), folder);
+            if (rep.isValid()) {
+                std::cout << rep.value().toStdString() << "\n";
+                return 0;
+            }
+        }
+        ScanSettings s = loadDefaultScanSettings();
+        if (!folder.isEmpty()) s.includeFolders = {folder};
+        const AdvisorReport rep = scanAndAdvise(s);
+        std::cout << "Candidates: " << rep.candidateImages.size()
+                  << ", skipped dirs: " << rep.skippedDirs.size()
+                  << ", est time: ~" << static_cast<int>(rep.candidateImages.size() * 0.06) << "s\n";
+        return 0;
+    }
+
+    if (cmd == QLatin1String("similar") && args.size() >= 3) {
+        const QString refPath = QFileInfo(args[2]).absoluteFilePath();
+        int limit = 15;
+        for (int i = 3; i + 1 < args.size(); ++i) {
+            if (args[i] == QLatin1String("--limit")) {
+                bool ok = false;
+                const int v = args[i + 1].toInt(&ok);
+                if (ok && v > 0) limit = v;
+            }
+        }
+        if (iface.isValid()) {
+            QDBusReply<QString> rep = iface.call(QStringLiteral("SimilarJson"), refPath, limit);
+            if (rep.isValid()) {
+                const auto doc = QJsonDocument::fromJson(rep.value().toUtf8());
+                for (const QJsonValue &v : doc.array()) {
+                    const QJsonObject o = v.toObject();
+                    std::cout << std::fixed << std::setprecision(4) << o.value(QStringLiteral("score")).toDouble()
+                              << "  [" << std::setw(11) << std::left
+                              << o.value(QStringLiteral("kind")).toString().toStdString() << std::right << "]  "
+                              << o.value(QStringLiteral("path")).toString().toStdString() << "\n";
+                }
+                return 0;
+            }
+        }
+        std::cerr << "Daemon org.kde.KdeVisualSearch1 is not running.\n";
+        return 1;
     }
 
     if (cmd == QLatin1String("search") && args.size() >= 3) {

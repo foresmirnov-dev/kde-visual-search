@@ -19,6 +19,7 @@
 #include <QDBusInterface>
 #include <QDBusReply>
 #include <QDateTime>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -116,6 +117,7 @@ KIO::UDSEntry createDirEntry(const QString &udsName, const QString &displayName 
 KIO::UDSEntry createFileEntry(const QFileInfo &fi,
                               const QString &uniqueName,
                               const QString &reasonComment,
+                              int relevanceRank,
                               QMimeDatabase &mimeDb)
 {
     const QString path = fi.absoluteFilePath();
@@ -125,6 +127,9 @@ KIO::UDSEntry createFileEntry(const QFileInfo &fi,
     entry.fastInsert(KIO::UDSEntry::UDS_DISPLAY_NAME, fi.fileName());
     if (!reasonComment.isEmpty()) {
         entry.fastInsert(KIO::UDSEntry::UDS_COMMENT, reasonComment);
+    }
+    if (relevanceRank > 0) {
+        entry.fastInsert(KIO::UDSEntry::UDS_EXTRA, QString::number(relevanceRank));
     }
     entry.fastInsert(KIO::UDSEntry::UDS_LOCAL_PATH, path);
     entry.fastInsert(KIO::UDSEntry::UDS_TARGET_URL, QUrl::fromLocalFile(path).toString());
@@ -169,6 +174,7 @@ public:
 
         std::unordered_set<QString> usedNames;
         std::unordered_set<QString> seenPaths;
+        int nextRank = 1;
 
         auto makeUniqueName = [&usedNames](const QFileInfo &fi) -> QString {
             const QString baseName = fi.fileName();
@@ -186,12 +192,19 @@ public:
 #ifdef HAVE_KF6_BALOO
         // In unified hybrid mode (Dolphin Ctrl+F), exact Baloo matches (file names, document text, and OCR text)
         // come FIRST so users always see exact hits immediately alongside visual semantic image matches.
-        const bool wantBaloo = req.hybrid && !req.query.isEmpty() && req.kind.isEmpty();
-        if (wantBaloo) {
+        const bool wantExact = req.hybrid && !req.query.isEmpty() && req.kind.isEmpty();
+        bool usedBaloo = false;
+        if (wantExact) {
             Baloo::IndexerConfig cfg;
-            if (cfg.fileIndexingEnabled()) {
+            const bool balooCoversFolder = cfg.fileIndexingEnabled()
+                && (req.folder.isEmpty() || cfg.shouldBeIndexed(req.folder));
+            if (balooCoversFolder) {
+                usedBaloo = true;
+                // Escape Baloo/Xapian syntax characters (`:`, quotes, parens) so plain user text never crashes/mis-parses.
+                QString safeQuery = req.query;
+                safeQuery.replace(QLatin1Char('"'), QLatin1Char(' '));
                 Baloo::Query bq;
-                bq.setSearchString(req.query);
+                bq.setSearchString(safeQuery);
                 bq.setLimit(50);
                 if (!req.folder.isEmpty()) {
                     bq.setIncludeFolder(req.folder);
@@ -208,7 +221,33 @@ public:
                     }
                     const QString reason = i18nc("@info:tooltip reason why file matched",
                                                  "Matched by file name or text content");
-                    entries.append(createFileEntry(fi, makeUniqueName(fi), reason, mimeDb));
+                    entries.append(createFileEntry(fi, makeUniqueName(fi), reason, nextRank++, mimeDb));
+                }
+            }
+        }
+        // Fallback when Baloo is disabled or does not index the requested local folder (e.g. /tmp or USB drive):
+        // bounded filename scan so Ctrl+F still finds regular files and directories!
+        if (wantExact && !usedBaloo && !req.folder.isEmpty() && QFileInfo::exists(req.folder)) {
+            const QStringList terms = req.query.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            QDirIterator dit(req.folder, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+            int visited = 0;
+            int found = 0;
+            while (dit.hasNext() && visited < 4000 && found < 50) {
+                ++visited;
+                const QString path = dit.next();
+                const QFileInfo fi = dit.fileInfo();
+                const QString nameLower = fi.fileName().toLower();
+                bool matchAll = !terms.isEmpty();
+                for (const QString &t : terms) {
+                    if (!nameLower.contains(t)) {
+                        matchAll = false;
+                        break;
+                    }
+                }
+                if (matchAll && seenPaths.insert(path).second) {
+                    const QString reason = i18nc("@info:tooltip reason why file matched", "Matched by file name");
+                    entries.append(createFileEntry(fi, makeUniqueName(fi), reason, nextRank++, mimeDb));
+                    ++found;
                 }
             }
         }
@@ -250,7 +289,7 @@ public:
                             continue;
                         }
                         const QString kind = obj.value(QStringLiteral("kind")).toString();
-                        entries.append(createFileEntry(fi, makeUniqueName(fi), localizedKindReason(kind), mimeDb));
+                        entries.append(createFileEntry(fi, makeUniqueName(fi), localizedKindReason(kind), nextRank++, mimeDb));
                     }
                 }
             }
