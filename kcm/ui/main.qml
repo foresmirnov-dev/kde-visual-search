@@ -185,7 +185,7 @@ KCM.SimpleKCM {
 
                 QQC2.Button {
                     icon.name: "configure"
-                    text: i18nc("@action:button", "Configure Indexed Folders (Baloo)…")
+                    text: i18nc("@action:button", "Open File Search Settings")
                     onClicked: kcm.openFileSearchSettings()
                 }
             }
