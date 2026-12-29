@@ -19,6 +19,7 @@ find_package(KF6Baloo QUIET)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(EXIV2 IMPORTED_TARGET exiv2)
+    pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
 endif()
 find_package(KdeInference REQUIRED)
 find_package(SQLite3 REQUIRED)
@@ -73,6 +74,10 @@ set_target_properties(kde-visual-search-worker PROPERTIES
 target_link_libraries(kde-visual-search-worker PRIVATE
     kde_visual_search_core
 )
+if(FFMPEG_FOUND)
+    target_compile_definitions(kde-visual-search-worker PRIVATE HAVE_FFMPEG=1)
+    target_link_libraries(kde-visual-search-worker PRIVATE PkgConfig::FFMPEG)
+endif()
 
 add_executable(kde-visual-search
     src/cli_main.cpp

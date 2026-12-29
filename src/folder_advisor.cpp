@@ -14,7 +14,15 @@
 #include <QTextStream>
 
 #include <algorithm>
-#include <set>
+#include <cctype>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_set>
 
 namespace KdeVisualSearch
 {
@@ -22,37 +30,63 @@ namespace KdeVisualSearch
 namespace
 {
 
-bool isStandardImageExt(const QString &ext)
+std::string toLowerAscii(std::string_view sv)
 {
-    static const std::set<QString> kExts = {
-        QStringLiteral("jpg"),
-        QStringLiteral("jpeg"),
-        QStringLiteral("png"),
-        QStringLiteral("webp"),
-        QStringLiteral("bmp"),
-        QStringLiteral("tif"),
-        QStringLiteral("tiff"),
-        QStringLiteral("heic"),
-        QStringLiteral("heif"),
-        QStringLiteral("avif"),
-        QStringLiteral("jxl"),
-    };
-    return kExts.count(ext) > 0;
+    std::string out(sv.size(), '\0');
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
+    }
+    return out;
 }
 
-bool isCameraRawExt(const QString &ext)
+std::string_view extOf(std::string_view name)
 {
-    static const std::set<QString> kRaw = {
-        QStringLiteral("cr2"),
-        QStringLiteral("cr3"),
-        QStringLiteral("dng"),
-        QStringLiteral("nef"),
-        QStringLiteral("arw"),
-        QStringLiteral("raf"),
-        QStringLiteral("orf"),
-        QStringLiteral("rw2"),
+    const auto dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= name.size()) {
+        return {};
+    }
+    return name.substr(dot + 1);
+}
+
+std::string_view stemOf(std::string_view name)
+{
+    const auto dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot == 0) {
+        return name;
+    }
+    return name.substr(0, dot);
+}
+
+bool isStandardImageExt(std::string_view extLower)
+{
+    static const std::unordered_set<std::string_view> kExts = {
+        "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif", "jxl",
     };
-    return kRaw.count(ext) > 0;
+    return kExts.count(extLower) > 0;
+}
+
+bool isCameraRawExt(std::string_view extLower)
+{
+    static const std::unordered_set<std::string_view> kRaw = {
+        "cr2", "cr3", "dng", "nef", "arw", "raf", "orf", "rw2",
+    };
+    return kRaw.count(extLower) > 0;
+}
+
+bool isVideoExt(std::string_view extLower)
+{
+    static const std::unordered_set<std::string_view> kVid = {
+        "mp4", "mkv", "webm", "mov", "avi", "m4v",
+    };
+    return kVid.count(extLower) > 0;
+}
+
+bool isQaOrTempFileName(std::string_view fnameLower)
+{
+    return fnameLower.starts_with("qa_sheet")
+        || fnameLower.starts_with("trim_strip")
+        || fnameLower.starts_with("cut_strip")
+        || fnameLower.starts_with("digikamtempfile.");
 }
 
 QString normalizeDirPath(QString path)
@@ -65,96 +99,52 @@ QString normalizeDirPath(QString path)
     return path;
 }
 
-/// Returns empty string if directory should be traversed, or a human-readable skip reason.
-QString classifyDirectorySkipReason(const QString &dirPath, const QStringList &userExcludes)
+bool isSkipDirName(const std::string &lower, QString &reasonOut, const std::string &origName)
 {
-    const QString clean = QDir::cleanPath(dirPath);
-    const QString withSlash = clean.endsWith(QLatin1Char('/')) ? clean : (clean + QLatin1Char('/'));
-    for (const QString &ex : userExcludes) {
-        if (withSlash.startsWith(ex)) {
-            return QStringLiteral("Excluded in baloofilerc");
-        }
-    }
-
-    const QFileInfo dirFi(clean);
-    const QString name = dirFi.fileName();
-    const QString lower = name.toLower();
-
-    // 1. Standard freedesktop.org CACHEDIR.TAG marker.
-    if (QFileInfo::exists(clean + QStringLiteral("/CACHEDIR.TAG"))) {
-        return QStringLiteral("Cache directory (CACHEDIR.TAG)");
-    }
-
-    // 2. Well-known code dependencies, build outputs, NAS/OS trash and photo app internal bundles.
-    static const std::set<QString> kSkipDirNames = {
-        QStringLiteral("node_modules"),
-        QStringLiteral("bower_components"),
-        QStringLiteral("site-packages"),
-        QStringLiteral("dist-packages"),
-        QStringLiteral("__pycache__"),
-        QStringLiteral(".venv"),
-        QStringLiteral("venv"),
-        QStringLiteral(".git"),
-        QStringLiteral(".cache"),
-        QStringLiteral(".thumbnails"),
-        QStringLiteral("thumbnails"),
-        QStringLiteral("@eadir"),
-        QStringLiteral("#recycle"),
-        QStringLiteral("#snapshot"),
-        QStringLiteral("$recycle.bin"),
-        QStringLiteral("system volume information"),
-        QStringLiteral("cmakefiles"),
-        QStringLiteral(".mypy_cache"),
-        QStringLiteral(".pytest_cache"),
-        QStringLiteral(".ruff_cache"),
-        QStringLiteral("lost+found"),
+    static const std::unordered_set<std::string_view> kSkipDirNames = {
+        "node_modules", "bower_components", "site-packages", "dist-packages",
+        "__pycache__", ".venv", "venv", ".git", ".cache", ".thumbnails", "thumbnails",
+        "@eadir", "#recycle", "#snapshot", "$recycle.bin", "system volume information",
+        "cmakefiles", ".mypy_cache", ".pytest_cache", ".ruff_cache", "lost+found",
     };
     if (kSkipDirNames.count(lower) > 0) {
-        return QStringLiteral("System/code cache directory (%1)").arg(name);
+        reasonOut = QStringLiteral("System/code cache directory (%1)").arg(QString::fromUtf8(origName.data(), static_cast<qsizetype>(origName.size())));
+        return true;
     }
-
-    if (lower.endsWith(QLatin1String(".photoslibrary")) || lower.endsWith(QLatin1String(".lrdata"))
-        || lower.endsWith(QLatin1String(".lrlibrary")) || lower.startsWith(QLatin1String("appdata_"))) {
-        return QStringLiteral("Application internal library/cache (%1)").arg(name);
+    if (lower.ends_with(".photoslibrary") || lower.ends_with(".lrdata")
+        || lower.ends_with(".lrlibrary") || lower.starts_with("appdata_")) {
+        reasonOut = QStringLiteral("Application internal library/cache (%1)").arg(QString::fromUtf8(origName.data(), static_cast<qsizetype>(origName.size())));
+        return true;
     }
-
-    // 3. Linked git worktrees: `.git` is a regular file rather than a directory (dedup vs main checkout).
-    const QFileInfo gitEntry(clean + QStringLiteral("/.git"));
-    if (gitEntry.exists() && gitEntry.isFile()) {
-        return QStringLiteral("Linked git worktree (deduplicated)");
+    if (lower == "qa" || lower == "_sheets" || lower == "sheets"
+        || lower == "trim_strips" || lower == "cut_strips"
+        || lower == "_tmp_frames" || lower == "tmp_frames" || lower.ends_with("_qa")
+        || lower == "tex" || lower.ends_with("_tex")
+        || lower == "textures" || lower == "sprites" || lower == "icons") {
+        reasonOut = QStringLiteral("Technical textures / QA contact sheets (%1)").arg(QString::fromUtf8(origName.data(), static_cast<qsizetype>(origName.size())));
+        return true;
     }
-
-    // 4. Build directories inside code repos (CMakeCache.txt or Cargo target dir).
-    if (QFileInfo::exists(clean + QStringLiteral("/CMakeCache.txt"))) {
-        return QStringLiteral("CMake build directory");
-    }
-    if (lower == QLatin1String("target") && QFileInfo::exists(dirFi.dir().filePath(QStringLiteral("Cargo.toml")))) {
-        return QStringLiteral("Rust Cargo build target directory");
-    }
-    if ((lower == QLatin1String("build") || lower == QLatin1String("dist"))
-        && (QFileInfo::exists(dirFi.dir().filePath(QStringLiteral("package.json")))
-            || QFileInfo::exists(dirFi.dir().filePath(QStringLiteral("CMakeLists.txt")))
-            || QFileInfo::exists(dirFi.dir().filePath(QStringLiteral("pyproject.toml"))))) {
-        return QStringLiteral("Software build output directory");
-    }
-
-    // 5. Technical 3D textures, sprites, UI icons and QA contact-sheet directories.
-    if (lower == QLatin1String("qa") || lower == QLatin1String("_sheets") || lower == QLatin1String("sheets")
-        || lower == QLatin1String("trim_strips") || lower.endsWith(QLatin1String("_qa"))
-        || lower == QLatin1String("tex") || lower.endsWith(QLatin1String("_tex"))
-        || lower == QLatin1String("textures") || lower == QLatin1String("sprites")
-        || lower == QLatin1String("icons")) {
-        return QStringLiteral("Technical textures / QA contact sheets (%1)").arg(name);
-    }
-
-    return {};
+    return false;
 }
 
-bool isQaOrTempFileName(const QString &fnameLower)
+std::unordered_set<std::string> collectSiblingStems(const std::string &parentDir,
+                                                    const char *siblingName,
+                                                    bool videosMode)
 {
-    return fnameLower.startsWith(QLatin1String("qa_sheet"))
-        || fnameLower.startsWith(QLatin1String("trim_strip"))
-        || fnameLower.startsWith(QLatin1String("digikamtempfile."));
+    std::unordered_set<std::string> stems;
+    const std::string sibPath = parentDir + "/" + siblingName;
+    DIR *d = ::opendir(sibPath.c_str());
+    if (!d) return stems;
+    while (struct dirent *ent = ::readdir(d)) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string fnameLower = toLowerAscii(ent->d_name);
+        const std::string_view ext = extOf(fnameLower);
+        if (videosMode ? isVideoExt(ext) : (ext == "webp")) {
+            stems.emplace(stemOf(fnameLower));
+        }
+    }
+    ::closedir(d);
+    return stems;
 }
 
 } // namespace
@@ -165,6 +155,7 @@ ScanSettings loadDefaultScanSettings()
     const QString home = QDir::homePath();
     for (const QString &rel : {
              QStringLiteral("Pictures"),
+             QStringLiteral("Videos"),
              QStringLiteral("Downloads"),
              QStringLiteral("Documents"),
              QStringLiteral("Desktop"),
@@ -227,126 +218,306 @@ ScanSettings loadDefaultScanSettings()
 AdvisorReport scanAndAdvise(const ScanSettings &settings)
 {
     AdvisorReport report;
-    std::set<QString> seenFiles;
-    std::set<QString> seenDirs;
+    std::unordered_set<std::string> seenFiles;
+    std::unordered_set<std::string> seenDirs;
+
+    std::vector<std::string> userExcludesUtf8;
+    userExcludesUtf8.reserve(static_cast<std::size_t>(settings.excludeFolders.size()));
+    for (const QString &ex : settings.excludeFolders) {
+        userExcludesUtf8.push_back(normalizeDirPath(ex).toUtf8().toStdString());
+    }
+
+    static const QList<QByteArray> kQtSupportedFormats = QImageReader::supportedImageFormats();
+    std::unordered_set<std::string> qtSupportedRaw;
+    for (const QByteArray &fmt : kQtSupportedFormats) {
+        qtSupportedRaw.insert(toLowerAscii(std::string_view(fmt.constData(), static_cast<std::size_t>(fmt.size()))));
+    }
+
+    auto recordSkippedDir = [&](const std::string &dirUtf8, const QString &skipReason, const std::string &dirLower) {
+        const QString dirQ = QString::fromUtf8(dirUtf8.data(), static_cast<qsizetype>(dirUtf8.size()));
+        report.skippedDirs.push_back(FolderDecision{dirQ, false, skipReason, 0});
+        const bool safeForBalooExclude =
+            skipReason.startsWith(QLatin1String("CMake build"))
+            || skipReason.startsWith(QLatin1String("Cache directory"))
+            || dirLower.ends_with("_tex")
+            || dirLower == "trim_strips"
+            || dirLower == "cut_strips"
+            || dirLower.ends_with("_qa");
+        if (safeForBalooExclude) {
+            const std::string withSlash = (!dirUtf8.empty() && dirUtf8.back() == '/') ? dirUtf8 : (dirUtf8 + "/");
+            bool alreadyCovered = false;
+            for (const std::string &ex : userExcludesUtf8) {
+                if (withSlash.starts_with(ex)) {
+                    alreadyCovered = true;
+                    break;
+                }
+            }
+            if (!alreadyCovered) {
+                report.recommendedBalooExcludes.push_back(QString::fromUtf8(withSlash.data(), static_cast<qsizetype>(withSlash.size())));
+            }
+        }
+    };
 
     for (const QString &root : settings.includeFolders) {
-        if (!QFileInfo::exists(root)) continue;
-        std::vector<QString> stack = {QDir::cleanPath(root)};
+        const std::string cleanRoot = QDir::cleanPath(root).toUtf8().toStdString();
+        struct stat rootSt {};
+        if (::stat(cleanRoot.c_str(), &rootSt) != 0 || !S_ISDIR(rootSt.st_mode)) {
+            continue;
+        }
+
+        // Stack stores (dirPath, parentHasBuildManifest) to eliminate redundant parent stat() calls.
+        std::vector<std::pair<std::string, uint8_t>> stack;
+        stack.emplace_back(cleanRoot, 0);
 
         while (!stack.empty()) {
-            const QString dirPath = stack.back();
+            auto [dirPath, parentFlags] = std::move(stack.back());
             stack.pop_back();
             if (!seenDirs.insert(dirPath).second) {
                 continue;
             }
 
-            const QString skipReason = classifyDirectorySkipReason(dirPath, settings.excludeFolders);
-            if (!skipReason.isEmpty()) {
-                report.skippedDirs.push_back(FolderDecision{dirPath, false, skipReason, 0});
-                const QString normWithSlash = normalizeDirPath(dirPath);
-                const QString dirLower = QFileInfo(dirPath).fileName().toLower();
-                const bool safeForBalooExclude =
-                    skipReason.startsWith(QLatin1String("CMake build"))
-                    || skipReason.startsWith(QLatin1String("Cache directory"))
-                    || dirLower.endsWith(QLatin1String("_tex"))
-                    || dirLower == QLatin1String("trim_strips")
-                    || dirLower.endsWith(QLatin1String("_qa"));
-                if (safeForBalooExclude) {
-                    bool alreadyCovered = false;
-                    for (const QString &ex : settings.excludeFolders) {
-                        if (normWithSlash.startsWith(ex)) {
-                            alreadyCovered = true;
-                            break;
-                        }
-                    }
-                    if (!alreadyCovered) {
-                        report.recommendedBalooExcludes.push_back(normWithSlash);
-                    }
+            const std::string withSlash = (!dirPath.empty() && dirPath.back() == '/') ? dirPath : (dirPath + "/");
+            bool excludedByBaloo = false;
+            for (const std::string &ex : userExcludesUtf8) {
+                if (withSlash.starts_with(ex)) {
+                    excludedByBaloo = true;
+                    break;
                 }
+            }
+            const auto slashPos = dirPath.rfind('/');
+            const std::string dirName = (slashPos == std::string::npos) ? dirPath : dirPath.substr(slashPos + 1);
+            const std::string dirLower = toLowerAscii(dirName);
+
+            if (excludedByBaloo) {
+                recordSkippedDir(dirPath, QStringLiteral("Excluded in baloofilerc"), dirLower);
                 continue;
             }
 
-            QDir dir(dirPath);
-            const QFileInfoList entries = dir.entryInfoList(
-                QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks,
-                QDir::Name);
+            QString nameSkipReason;
+            if (isSkipDirName(dirLower, nameSkipReason, dirName)) {
+                recordSkippedDir(dirPath, nameSkipReason, dirLower);
+                continue;
+            }
 
-            // If this directory is `raw/` with a sibling `../webp/` directory, collect sibling `.webp` stems
-            // so we deduplicate per-file without dropping unique files in `raw/`.
-            std::set<QString> siblingWebpStems;
-            if (dir.dirName().compare(QLatin1String("raw"), Qt::CaseInsensitive) == 0) {
-                QDir parentDir = dir;
-                if (parentDir.cdUp()) {
-                    const QFileInfo webpFi(parentDir.filePath(QStringLiteral("webp")));
-                    if (webpFi.exists() && webpFi.isDir()) {
-                        const QFileInfoList webpEntries = QDir(webpFi.absoluteFilePath())
-                                                              .entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
-                        for (const QFileInfo &wfi : webpEntries) {
-                            if (wfi.suffix().compare(QLatin1String("webp"), Qt::CaseInsensitive) == 0) {
-                                siblingWebpStems.insert(wfi.completeBaseName().toLower());
-                            }
+            // Build output detection via parent flags (0 extra stat calls!).
+            // bit 0 = Cargo.toml, bit 1 = package.json/CMakeLists.txt/pyproject.toml
+            if (dirLower == "target" && (parentFlags & 1U)) {
+                recordSkippedDir(dirPath, QStringLiteral("Rust Cargo build target directory"), dirLower);
+                continue;
+            }
+            if ((dirLower == "build" || dirLower == "dist") && (parentFlags & 2U)) {
+                recordSkippedDir(dirPath, QStringLiteral("Software build output directory"), dirLower);
+                continue;
+            }
+
+            DIR *d = ::opendir(dirPath.c_str());
+            if (!d) continue;
+            const int dfd = ::dirfd(d);
+
+            // Single POSIX readdir pass collects directory markers, child dirs, and candidate file names
+            // WITHOUT calling stat() on irrelevant files (code, docs, binaries, etc.).
+            bool hasCacheTag = false;
+            bool hasCmakeCache = false;
+            bool hasLinkedGitFile = false;
+            uint8_t myBuildFlags = 0;
+
+            std::vector<std::string> childDirs;
+            struct PendingEntry {
+                std::string name;
+                std::string lower;
+                std::string ext;
+                bool isVideo;
+                bool isRaw;
+            };
+            std::vector<PendingEntry> pendingFiles;
+            std::unordered_set<std::string> processedStems;
+
+            while (struct dirent *ent = ::readdir(d)) {
+                const char *cname = ent->d_name;
+                if (cname[0] == '.' && (cname[1] == '\0' || (cname[1] == '.' && cname[2] == '\0'))) {
+                    continue;
+                }
+
+                // Check hidden/special markers in the same readdir pass!
+                if (std::strcmp(cname, "CACHEDIR.TAG") == 0) {
+                    hasCacheTag = true;
+                    break;
+                }
+                if (std::strcmp(cname, "CMakeCache.txt") == 0) {
+                    hasCmakeCache = true;
+                    break;
+                }
+                if (std::strcmp(cname, ".git") == 0) {
+                    if (ent->d_type == DT_REG) {
+                        hasLinkedGitFile = true;
+                        break;
+                    }
+                    if (ent->d_type == DT_UNKNOWN) {
+                        struct stat gst {};
+                        if (::fstatat(dfd, cname, &gst, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(gst.st_mode)) {
+                            hasLinkedGitFile = true;
+                            break;
                         }
+                    }
+                    continue;
+                }
+                if (std::strcmp(cname, "Cargo.toml") == 0) {
+                    myBuildFlags |= 1U;
+                    continue;
+                }
+                if (std::strcmp(cname, "package.json") == 0
+                    || std::strcmp(cname, "CMakeLists.txt") == 0
+                    || std::strcmp(cname, "pyproject.toml") == 0) {
+                    myBuildFlags |= 2U;
+                    continue;
+                }
+
+                // Skip hidden files and hidden directories (`.git`, `.cache`, etc.)
+                if (cname[0] == '.') {
+                    continue;
+                }
+
+                unsigned char dtype = ent->d_type;
+                if (dtype == DT_LNK) {
+                    continue; // Match QDir::NoSymLinks
+                }
+
+                const std::string_view sv(cname);
+                if (dtype == DT_DIR) {
+                    childDirs.emplace_back(sv);
+                    continue;
+                }
+
+                // Check extension BEFORE calling stat() when DT_REG or DT_UNKNOWN!
+                if (dtype == DT_REG) {
+                    const std::string lower = toLowerAscii(sv);
+                    const std::string_view extSv = extOf(lower);
+                    const bool stdImg = isStandardImageExt(extSv);
+                    const bool rawImg = !stdImg && isCameraRawExt(extSv);
+                    const bool vid = !stdImg && !rawImg && isVideoExt(extSv);
+                    if (!stdImg && !rawImg && !vid) {
+                        continue;
+                    }
+                    if (isQaOrTempFileName(lower)) {
+                        ++report.skippedQaFiles;
+                        continue;
+                    }
+                    if (stdImg) {
+                        processedStems.emplace(stemOf(lower));
+                    }
+                    pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg});
+                } else if (dtype == DT_UNKNOWN) {
+                    struct stat st {};
+                    if (::fstatat(dfd, cname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+                    if (S_ISDIR(st.st_mode)) {
+                        childDirs.emplace_back(sv);
+                    } else if (S_ISREG(st.st_mode)) {
+                        const std::string lower = toLowerAscii(sv);
+                        const std::string_view extSv = extOf(lower);
+                        const bool stdImg = isStandardImageExt(extSv);
+                        const bool rawImg = !stdImg && isCameraRawExt(extSv);
+                        const bool vid = !stdImg && !rawImg && isVideoExt(extSv);
+                        if (!stdImg && !rawImg && !vid) continue;
+                        if (isQaOrTempFileName(lower)) {
+                            ++report.skippedQaFiles;
+                            continue;
+                        }
+                        if (stdImg) {
+                            processedStems.emplace(stemOf(lower));
+                        }
+                        pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg});
                     }
                 }
             }
 
-            // First pass in this folder: collect processed image stems for RAW+JPEG deduplication.
-            std::set<QString> processedStems;
-            for (const QFileInfo &fi : entries) {
-                if (fi.isFile() && isStandardImageExt(fi.suffix().toLower())) {
-                    processedStems.insert(fi.completeBaseName().toLower());
-                }
+            if (hasCacheTag) {
+                ::closedir(d);
+                recordSkippedDir(dirPath, QStringLiteral("Cache directory (CACHEDIR.TAG)"), dirLower);
+                continue;
+            }
+            if (hasCmakeCache) {
+                ::closedir(d);
+                recordSkippedDir(dirPath, QStringLiteral("CMake build directory"), dirLower);
+                continue;
+            }
+            if (hasLinkedGitFile) {
+                ::closedir(d);
+                recordSkippedDir(dirPath, QStringLiteral("Linked git worktree (deduplicated)"), dirLower);
+                continue;
             }
 
-            static const QList<QByteArray> kQtSupportedFormats = QImageReader::supportedImageFormats();
+            // Push subdirectories in reverse lexical order so stack pops in lexical order.
+            std::sort(childDirs.begin(), childDirs.end());
+            for (auto it = childDirs.rbegin(); it != childDirs.rend(); ++it) {
+                stack.emplace_back(withSlash + *it, myBuildFlags);
+            }
 
-            for (const QFileInfo &fi : entries) {
-                if (fi.fileName().startsWith(QLatin1Char('.'))) {
-                    continue;
-                }
-                const QString fullPath = fi.absoluteFilePath();
-                if (fi.isDir()) {
-                    stack.push_back(fullPath);
-                    continue;
-                }
-                if (!fi.isFile()) continue;
-                if (fi.size() <= 0 || fi.size() > settings.maxFileSizeBytes) continue;
+            // Per-file deduplication for `raw/` alongside sibling `../webp/` (images) or `../ready/` (videos).
+            std::unordered_set<std::string> siblingWebpStems;
+            std::unordered_set<std::string> siblingReadyVideoStems;
+            if (dirLower == "raw" && slashPos != std::string::npos && !pendingFiles.empty()) {
+                const std::string parentDir = dirPath.substr(0, slashPos);
+                siblingWebpStems = collectSiblingStems(parentDir, "webp", false);
+                siblingReadyVideoStems = collectSiblingStems(parentDir, "ready", true);
+            }
 
-                const QString fnameLower = fi.fileName().toLower();
-                if (isQaOrTempFileName(fnameLower)) {
-                    ++report.skippedQaFiles;
-                    continue;
-                }
-
-                const QString ext = fi.suffix().toLower();
-                const QString stemLower = fi.completeBaseName().toLower();
-                if (!siblingWebpStems.empty() && siblingWebpStems.count(stemLower) > 0) {
-                    ++report.skippedRawDuplicates;
-                    continue;
-                }
-
-                if (isCameraRawExt(ext)) {
-                    if (processedStems.count(stemLower) > 0) {
+            for (const auto &pe : pendingFiles) {
+                const std::string stemLower(stemOf(pe.lower));
+                if (pe.isVideo) {
+                    if (!siblingReadyVideoStems.empty() && siblingReadyVideoStems.count(stemLower) > 0) {
                         ++report.skippedRawDuplicates;
                         continue;
                     }
-                    // Keep standalone RAW only if Qt has an imageformat reader installed for it.
-                    if (!kQtSupportedFormats.contains(ext.toLatin1())) {
+                } else {
+                    if (!siblingWebpStems.empty() && siblingWebpStems.count(stemLower) > 0) {
+                        ++report.skippedRawDuplicates;
                         continue;
                     }
-                } else if (!isStandardImageExt(ext)) {
-                    continue;
+                    if (pe.isRaw) {
+                        if (processedStems.count(stemLower) > 0) {
+                            ++report.skippedRawDuplicates;
+                            continue;
+                        }
+                        if (qtSupportedRaw.count(pe.ext) == 0) {
+                            continue;
+                        }
+                    }
                 }
 
-                if (seenFiles.insert(fullPath).second) {
-                    report.candidateImages.push_back(fullPath);
+                struct stat st {};
+                if (::fstatat(dfd, pe.name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+                const int64_t fsize = static_cast<int64_t>(st.st_size);
+                const int64_t mtime = static_cast<int64_t>(st.st_mtim.tv_sec);
+
+                if (pe.isVideo) {
+                    if (fsize < settings.minVideoSizeBytes || fsize > settings.maxVideoSizeBytes) {
+                        continue;
+                    }
+                } else {
+                    if (fsize <= 0 || fsize > settings.maxFileSizeBytes) {
+                        continue;
+                    }
+                }
+
+                const std::string fullUtf8 = withSlash + pe.name;
+                if (!seenFiles.insert(fullUtf8).second) {
+                    continue;
+                }
+                const QString fullQ = QString::fromUtf8(fullUtf8.data(), static_cast<qsizetype>(fullUtf8.size()));
+                if (pe.isVideo) {
+                    report.candidateVideos.push_back(CandidateFile{fullQ, mtime, fsize});
+                } else {
+                    report.candidateImages.push_back(fullQ);
+                    report.candidateImageFiles.push_back(CandidateFile{fullQ, mtime, fsize});
                 }
             }
+
+            ::closedir(d);
         }
     }
 
-    // Deduplicate and collapse nested recommended Baloo exclude paths.
     std::sort(report.recommendedBalooExcludes.begin(), report.recommendedBalooExcludes.end());
     report.recommendedBalooExcludes.erase(
         std::unique(report.recommendedBalooExcludes.begin(), report.recommendedBalooExcludes.end()),
@@ -360,6 +531,10 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
     report.recommendedBalooExcludes = std::move(collapsed);
 
     std::sort(report.candidateImages.begin(), report.candidateImages.end());
+    std::sort(report.candidateImageFiles.begin(), report.candidateImageFiles.end(),
+              [](const CandidateFile &a, const CandidateFile &b) { return a.path < b.path; });
+    std::sort(report.candidateVideos.begin(), report.candidateVideos.end(),
+              [](const CandidateFile &a, const CandidateFile &b) { return a.path < b.path; });
     return report;
 }
 

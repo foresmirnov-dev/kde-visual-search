@@ -349,9 +349,10 @@ void SearchService::indexingLoop(ScanSettings settings)
         // 1. Prune deleted files under mounted roots (protects unmounted volumes & external roots).
         m_store.pruneMissing(settings.includeFolders);
 
-        // 2. Smart directory advisor scan.
+        // 2. Smart directory advisor scan (POSIX fast pass with pre-fetched mtime & size for images + videos).
         const AdvisorReport advice = scanAndAdvise(settings);
-        const auto &files = advice.candidateImages;
+        const auto &imageFiles = advice.candidateImageFiles;
+        const auto &videoFiles = advice.candidateVideos;
 
         // Collect unique visited parent directories for event-driven KDirWatch (inotify).
         std::unordered_set<std::string> visitedDirSet;
@@ -362,26 +363,38 @@ void SearchService::indexingLoop(ScanSettings settings)
                 watchDirs.push_back(cr);
             }
         }
-        for (const QString &f : files) {
-            const QString pd = QFileInfo(f).absolutePath();
-            if (visitedDirSet.insert(pd.toUtf8().toStdString()).second) {
-                watchDirs.push_back(pd);
+        auto addParentDir = [&](const QString &f) {
+            const auto slash = f.lastIndexOf(QLatin1Char('/'));
+            if (slash > 0) {
+                const QString pd = f.left(slash);
+                if (visitedDirSet.insert(pd.toUtf8().toStdString()).second) {
+                    watchDirs.push_back(pd);
+                }
             }
-        }
+        };
+        for (const auto &cf : imageFiles) addParentDir(cf.path);
+        for (const auto &vf : videoFiles) addParentDir(vf.path);
         QMetaObject::invokeMethod(this, [this, watchDirs = std::move(watchDirs)]() {
             updateWatchedDirectories(watchDirs);
         }, Qt::QueuedConnection);
 
-        // 3. Remove legacy v1 rows now excluded by Smart Folder Advisor.
+        // 3. Remove legacy rows now excluded by Smart Folder Advisor (images + videos).
         std::unordered_set<std::string> allowedSet;
-        allowedSet.reserve(files.size());
-        for (const QString &f : files) {
-            allowedSet.insert(f.toUtf8().toStdString());
+        allowedSet.reserve(imageFiles.size());
+        for (const auto &cf : imageFiles) {
+            allowedSet.insert(cf.path.toUtf8().toStdString());
         }
         const std::size_t prunedExcluded = m_store.pruneExcluded(allowedSet, settings.includeFolders);
         if (prunedExcluded > 0) {
-            qCInfo(KDE_VISUAL_SEARCH) << "Pruned" << prunedExcluded << "previously indexed noise/excluded files";
+            qCInfo(KDE_VISUAL_SEARCH) << "Pruned" << prunedExcluded << "previously indexed noise/excluded images";
         }
+
+        std::unordered_set<std::string> allowedVideos;
+        allowedVideos.reserve(videoFiles.size());
+        for (const auto &vf : videoFiles) {
+            allowedVideos.insert(vf.path.toUtf8().toStdString());
+        }
+        m_store.pruneExcludedVideos(allowedVideos, settings.includeFolders);
 
         // 4. Compress legacy float32 rows to 4x smaller int8 blobs once + VACUUM.
         const std::size_t compacted = m_store.compactLegacyFloatRows();
@@ -390,7 +403,6 @@ void SearchService::indexingLoop(ScanSettings settings)
         }
 
         // 5. Retroactively classify any rows with kind == Unknown (0 vision inference!).
-        // Note: EXIF/XMP parsing via libexiv2 runs strictly inside the isolated worker process (never in-daemon).
         const std::size_t classified = m_store.backfillUnknownKinds([this](const QuantizedEmbedding &q) {
             return m_engine.classifyQuantized(q);
         });
@@ -403,27 +415,39 @@ void SearchService::indexingLoop(ScanSettings settings)
             topLevelDirs.insert(QDir::cleanPath(root).toUtf8().toStdString());
         }
 
-        std::vector<QString> pending;
-        pending.reserve(files.size());
-        for (const QString &path : files) {
+        std::vector<CandidateFile> pendingImages;
+        pendingImages.reserve(imageFiles.size());
+        for (const auto &cf : imageFiles) {
             if (m_stop.load() || isPaused()) break;
-            const QFileInfo fi(path);
-            if (!fi.exists() || !fi.isFile() || !fi.isReadable()) continue;
-            if (!m_store.isUpToDate(path, fi.lastModified().toSecsSinceEpoch(), fi.size())) {
-                pending.push_back(path);
+            if (!m_store.isUpToDate(cf.path, cf.mtime, cf.size)) {
+                pendingImages.push_back(cf);
             }
         }
 
-        m_totalCandidates.store(static_cast<int>(files.size()));
+        // Index videos strictly on AC power (never drain battery decoding video keyframes).
+        std::vector<CandidateFile> pendingVideos;
+        if (!m_onBattery.load() && !m_powerSaver.load()) {
+            pendingVideos.reserve(videoFiles.size());
+            for (const auto &vf : videoFiles) {
+                if (m_stop.load() || isPaused()) break;
+                if (!m_store.isVideoUpToDate(vf.path, vf.mtime, vf.size)) {
+                    pendingVideos.push_back(vf);
+                }
+            }
+        }
+
+        const std::size_t totalPending = pendingImages.size() + pendingVideos.size();
+        m_totalCandidates.store(static_cast<int>(imageFiles.size() + videoFiles.size()));
         m_skippedDirsCount.store(static_cast<int>(advice.skippedDirs.size()));
-        m_queueRemaining.store(static_cast<int>(pending.size()));
-        qCInfo(KDE_VISUAL_SEARCH) << "Smart scan:" << files.size() << "candidates,"
+        m_queueRemaining.store(static_cast<int>(totalPending));
+        qCInfo(KDE_VISUAL_SEARCH) << "Smart scan:" << imageFiles.size() << "images,"
+                                  << videoFiles.size() << "videos,"
                                   << advice.skippedDirs.size() << "dirs skipped,"
                                   << advice.skippedQaFiles << "QA sheets skipped,"
-                                  << advice.skippedRawDuplicates << "RAW/webp dups skipped,"
-                                  << pending.size() << "to index," << m_store.count() << "cached";
+                                  << advice.skippedRawDuplicates << "RAW/ready/webp dups skipped,"
+                                  << pendingImages.size() << "images +" << pendingVideos.size() << "videos to index,"
+                                  << m_store.count() << "images +" << m_store.videoCount() << "videos cached";
 
-        // Per-folder adaptive probe (in-memory only for this pass).
         struct FolderProbe {
             int total = 0;
             int noise = 0;
@@ -434,10 +458,12 @@ void SearchService::indexingLoop(ScanSettings settings)
         std::unordered_map<std::string, FolderProbe> dirProbes;
 
         const QString workerBin = resolveWorkerBinary();
-        constexpr int kWorkerRecycleBatch = 250; // Recycle isolated worker every 250 images to reclaim 100% driver RAM.
+        constexpr int kWorkerRecycleBatch = 1000; // Recycle isolated worker every 1000 items or if worker RSS > 1400 MiB.
+        constexpr qint64 kWorkerMaxRssMb = 1400;
 
         std::unique_ptr<QProcess> workerProc;
         int processedInCurrentWorker = 0;
+        qint64 lastWorkerRssMb = 0;
 
         auto stopWorker = [&]() {
             if (!workerProc) return;
@@ -451,11 +477,14 @@ void SearchService::indexingLoop(ScanSettings settings)
             }
             workerProc.reset();
             processedInCurrentWorker = 0;
+            lastWorkerRssMb = 0;
         };
 
         auto ensureWorker = [&]() -> bool {
             if (workerBin.isEmpty()) return false;
-            if (workerProc && workerProc->state() == QProcess::Running && processedInCurrentWorker < kWorkerRecycleBatch) {
+            if (workerProc && workerProc->state() == QProcess::Running
+                && processedInCurrentWorker < kWorkerRecycleBatch
+                && lastWorkerRssMb < kWorkerMaxRssMb) {
                 return true;
             }
             stopWorker();
@@ -468,15 +497,17 @@ void SearchService::indexingLoop(ScanSettings settings)
                 return false;
             }
             processedInCurrentWorker = 0;
+            lastWorkerRssMb = 0;
             return true;
         };
 
         std::size_t done = 0;
-        for (const QString &path : pending) {
+        for (const auto &cf : pendingImages) {
             if (m_stop.load() || isPaused()) break;
 
-            const QFileInfo fi(path);
-            const QString parentDir = fi.absolutePath();
+            const QString &path = cf.path;
+            const auto slash = path.lastIndexOf(QLatin1Char('/'));
+            const QString parentDir = (slash > 0) ? path.left(slash) : QStringLiteral("/");
             const std::string dirKey = parentDir.toUtf8().toStdString();
             auto &probe = dirProbes[dirKey];
             if (!probe.initialized) {
@@ -486,32 +517,34 @@ void SearchService::indexingLoop(ScanSettings settings)
                 }
             }
 
-            const int64_t mtime = fi.lastModified().toSecsSinceEpoch();
-            const int64_t fsize = fi.size();
+            const int64_t mtime = cf.mtime;
+            const int64_t fsize = cf.size;
 
             if (probe.skipRest) {
                 ++done;
-                m_queueRemaining.store(static_cast<int>(pending.size() - done));
+                m_queueRemaining.store(static_cast<int>(totalPending - done));
                 continue;
             }
 
-            // Fast rename/copy reuse in daemon without waking the worker process.
+            // Compute fast hash ONCE in daemon for O(1) rename/copy reuse, then pass it to worker so it's never hashed twice!
             const QString fastHash = computeFastFileHash(path, fsize);
             if (!fastHash.isEmpty()) {
                 if (const auto reused = m_store.lookupByHash(fastHash, fsize)) {
-                    PhotoMeta meta{path, mtime, fsize, 0, 0, reused->second, fastHash};
+                    PhotoMeta meta{path, mtime, fsize, 0, 0, reused->second, fastHash, 0};
                     m_store.upsert(meta, reused->first, m_engine.modelName());
                     ++done;
-                    m_queueRemaining.store(static_cast<int>(pending.size() - done));
+                    m_queueRemaining.store(static_cast<int>(totalPending - done));
                     continue;
                 }
             }
 
-            // Prefer isolated child worker process so daemon NEVER holds vision weights or image decoders in RAM.
-            // Use JSON-line requests so filenames containing '\n' can never desynchronize the IPC stream.
             if (ensureWorker()) {
                 QJsonObject reqObj;
                 reqObj.insert(QStringLiteral("path"), path);
+                reqObj.insert(QStringLiteral("media"), QStringLiteral("image"));
+                reqObj.insert(QStringLiteral("mtime"), static_cast<qint64>(mtime));
+                reqObj.insert(QStringLiteral("size"), static_cast<qint64>(fsize));
+                if (!fastHash.isEmpty()) reqObj.insert(QStringLiteral("hash"), fastHash);
                 const QByteArray reqLine = QJsonDocument(reqObj).toJson(QJsonDocument::Compact) + '\n';
                 workerProc->write(reqLine);
                 workerProc->waitForBytesWritten(3000);
@@ -525,24 +558,20 @@ void SearchService::indexingLoop(ScanSettings settings)
                         gotLine = true;
                         break;
                     }
-                    if (workerProc->state() != QProcess::Running) {
-                        break;
-                    }
+                    if (workerProc->state() != QProcess::Running) break;
                     workerProc->waitForReadyRead(250);
                 }
 
-                if (m_stop.load() || isPaused()) {
-                    break;
-                }
+                if (m_stop.load() || isPaused()) break;
 
                 if (!gotLine) {
-                    // Worker crashed or timed out on a corrupt/malicious image -> skip file and recycle worker cleanly!
                     qCWarning(KDE_VISUAL_SEARCH) << "Isolated worker crashed/timed out on" << path << "— marking skipped and recycling worker";
                     m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                     stopWorker();
                 } else {
                     ++processedInCurrentWorker;
                     const QJsonObject obj = QJsonDocument::fromJson(respLine).object();
+                    lastWorkerRssMb = obj.value(QStringLiteral("rssMb")).toInteger(lastWorkerRssMb);
                     if (obj.value(QStringLiteral("ok")).toBool()) {
                         QuantizedEmbedding qemb;
                         if (decodeWorkerEmbedding(obj, qemb)) {
@@ -555,7 +584,7 @@ void SearchService::indexingLoop(ScanSettings settings)
                                 std::lock_guard<std::mutex> lk(m_metaMutex);
                                 m_lastWorkerVisionDevice = vDev.toStdString();
                             }
-                            PhotoMeta meta{path, mtime, fsize, w, h, kind, hStr.isEmpty() ? fastHash : hStr};
+                            PhotoMeta meta{path, mtime, fsize, w, h, kind, hStr.isEmpty() ? fastHash : hStr, 0};
                             m_store.upsert(meta, qemb, m_engine.modelName());
 
                             if (!probe.disabled) {
@@ -578,17 +607,97 @@ void SearchService::indexingLoop(ScanSettings settings)
                     }
                 }
             } else {
-                // Fallback only if worker binary is somehow absent.
                 m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
             }
 
             ++done;
-            m_queueRemaining.store(static_cast<int>(pending.size() - done));
+            m_queueRemaining.store(static_cast<int>(totalPending - done));
+        }
+
+        // Index videos strictly on AC power using the same isolated worker (keyframe-seek via libavformat).
+        for (const auto &vf : pendingVideos) {
+            if (m_stop.load() || isPaused() || m_onBattery.load() || m_powerSaver.load()) break;
+
+            if (ensureWorker()) {
+                QJsonObject reqObj;
+                reqObj.insert(QStringLiteral("path"), vf.path);
+                reqObj.insert(QStringLiteral("media"), QStringLiteral("video"));
+                reqObj.insert(QStringLiteral("mtime"), static_cast<qint64>(vf.mtime));
+                reqObj.insert(QStringLiteral("size"), static_cast<qint64>(vf.size));
+                const QByteArray reqLine = QJsonDocument(reqObj).toJson(QJsonDocument::Compact) + '\n';
+                workerProc->write(reqLine);
+                workerProc->waitForBytesWritten(3000);
+
+                QByteArray respLine;
+                const QDateTime deadline = QDateTime::currentDateTimeUtc().addMSecs(45'000);
+                bool gotLine = false;
+                while (!m_stop.load() && !isPaused() && QDateTime::currentDateTimeUtc() < deadline) {
+                    if (workerProc->canReadLine()) {
+                        respLine = workerProc->readLine().trimmed();
+                        gotLine = true;
+                        break;
+                    }
+                    if (workerProc->state() != QProcess::Running) break;
+                    workerProc->waitForReadyRead(250);
+                }
+
+                if (m_stop.load() || isPaused()) break;
+
+                if (!gotLine) {
+                    qCWarning(KDE_VISUAL_SEARCH) << "Isolated worker crashed/timed out on video" << vf.path << "— skipping";
+                    m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
+                    stopWorker();
+                } else {
+                    processedInCurrentWorker += 12; // Count each video as ~12 frames toward worker recycle budget
+                    const QJsonObject obj = QJsonDocument::fromJson(respLine).object();
+                    lastWorkerRssMb = obj.value(QStringLiteral("rssMb")).toInteger(lastWorkerRssMb);
+                    if (obj.value(QStringLiteral("ok")).toBool()) {
+                        std::vector<VideoKeyframe> kfs;
+                        const QJsonArray fArr = obj.value(QStringLiteral("frames")).toArray();
+                        kfs.reserve(static_cast<std::size_t>(fArr.size()));
+                        for (const QJsonValue &fv : fArr) {
+                            const QJsonObject fo = fv.toObject();
+                            QuantizedEmbedding qe;
+                            if (decodeWorkerEmbedding(fo, qe)) {
+                                kfs.push_back(VideoKeyframe{fo.value(QStringLiteral("t")).toInt(0), qe});
+                            }
+                        }
+                        if (!kfs.empty()) {
+                            const QString vDev = obj.value(QStringLiteral("visionDevice")).toString();
+                            if (!vDev.isEmpty()) {
+                                std::lock_guard<std::mutex> lk(m_metaMutex);
+                                m_lastWorkerVisionDevice = vDev.toStdString();
+                            }
+                            PhotoMeta vm;
+                            vm.path = vf.path;
+                            vm.mtime = vf.mtime;
+                            vm.size = vf.size;
+                            vm.width = obj.value(QStringLiteral("w")).toInt(0);
+                            vm.height = obj.value(QStringLiteral("h")).toInt(0);
+                            vm.durationSec = obj.value(QStringLiteral("durationSec")).toInt(0);
+                            vm.kind = PhotoKind::Video;
+                            vm.hash = obj.value(QStringLiteral("hash")).toString();
+                            m_store.upsertVideo(vm, kfs, m_engine.modelName());
+                        } else {
+                            m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
+                        }
+                    } else {
+                        m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
+                    }
+                }
+            } else {
+                m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
+            }
+
+            ++done;
+            m_queueRemaining.store(static_cast<int>(totalPending - done));
         }
 
         // Always terminate the worker immediately when the batch finishes -> 0 MB vision RAM kept in idle!
         stopWorker();
-        qCInfo(KDE_VISUAL_SEARCH) << "Background indexing finished. Total indexed:" << m_store.count();
+        qCInfo(KDE_VISUAL_SEARCH) << "Background indexing finished. Total indexed:"
+                                  << m_store.count() << "images +" << m_store.videoCount()
+                                  << "videos (" << m_store.videoFrameCount() << "keyframes)";
     } catch (const std::exception &ex) {
         qCWarning(KDE_VISUAL_SEARCH) << "Indexing loop exception:" << ex.what();
     } catch (...) {
@@ -662,6 +771,12 @@ QString SearchService::SearchInFolderJson(const QString &query,
             o.insert(QStringLiteral("height"), h.meta.height);
             o.insert(QStringLiteral("mtime"), static_cast<qint64>(h.meta.mtime));
             o.insert(QStringLiteral("size"), static_cast<qint64>(h.meta.size));
+            if (h.matchedTimestampSec >= 0) {
+                o.insert(QStringLiteral("timestampSec"), h.matchedTimestampSec);
+            }
+            if (h.meta.durationSec > 0) {
+                o.insert(QStringLiteral("durationSec"), h.meta.durationSec);
+            }
             arr.append(o);
         }
     }
@@ -798,6 +913,7 @@ QString SearchService::StatusJson()
 {
     QJsonObject kinds;
     kinds.insert(QStringLiteral("photo"), static_cast<qint64>(m_store.countByKind(PhotoKind::Photo)));
+    kinds.insert(QStringLiteral("video"), static_cast<qint64>(m_store.videoCount()));
     kinds.insert(QStringLiteral("infographic"), static_cast<qint64>(m_store.countByKind(PhotoKind::Infographic)));
     kinds.insert(QStringLiteral("screenshot"), static_cast<qint64>(m_store.countByKind(PhotoKind::Screenshot)));
     kinds.insert(QStringLiteral("document"), static_cast<qint64>(m_store.countByKind(PhotoKind::Document)));
@@ -823,6 +939,8 @@ QString SearchService::StatusJson()
 
     QJsonObject obj;
     obj.insert(QStringLiteral("indexedCount"), static_cast<qint64>(m_store.count()));
+    obj.insert(QStringLiteral("indexedVideos"), static_cast<qint64>(m_store.videoCount()));
+    obj.insert(QStringLiteral("indexedVideoFrames"), static_cast<qint64>(m_store.videoFrameCount()));
     obj.insert(QStringLiteral("dbSizeBytes"), dbFi.exists() ? dbFi.size() : 0);
     obj.insert(QStringLiteral("totalCandidates"), m_totalCandidates.load());
     obj.insert(QStringLiteral("skippedDirsCount"), m_skippedDirsCount.load());

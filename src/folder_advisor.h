@@ -9,10 +9,17 @@
 #include <QStringList>
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace KdeVisualSearch
 {
+
+struct CandidateFile {
+    QString path;
+    int64_t mtime = 0;
+    int64_t size = 0;
+};
 
 struct FolderDecision {
     QString path;
@@ -24,6 +31,8 @@ struct FolderDecision {
 struct AdvisorReport {
     std::vector<FolderDecision> skippedDirs;
     std::vector<QString> candidateImages;
+    std::vector<CandidateFile> candidateImageFiles;
+    std::vector<CandidateFile> candidateVideos;
     std::size_t skippedRawDuplicates = 0;
     std::size_t skippedQaFiles = 0;
     QStringList recommendedBalooExcludes;
@@ -34,13 +43,15 @@ struct ScanSettings {
     QStringList excludeFolders;
     int minSidePx = 128;
     qint64 maxFileSizeBytes = 40LL * 1024 * 1024;
+    qint64 minVideoSizeBytes = 16LL * 1024;
+    qint64 maxVideoSizeBytes = 10LL * 1024 * 1024 * 1024;
 };
 
 /// Reads default user content folders + respects ~/.config/baloofilerc exclude folders.
 ScanSettings loadDefaultScanSettings();
 
-/// Smart directory profiler: detects CACHEDIR.TAG, code/build repos, linked git worktrees,
-/// NAS/library caches, QA contact sheets, 3D texture packs, and raw/webp or RAW+JPEG duplicates.
+/// Fast POSIX directory profiler: detects CACHEDIR.TAG, code/build repos, linked git worktrees,
+/// NAS/library caches, QA contact sheets, cut_strips/trim_strips, 3D texture packs, and raw/webp or raw/ready duplicates.
 AdvisorReport scanAndAdvise(const ScanSettings &settings);
 
 /// Convenience wrapper returning only candidate image paths.

@@ -110,10 +110,11 @@ public:
             m_deviceLabel = !vDev.isEmpty() ? vDev : (!tDev.isEmpty() ? tDev : i18nc("@info", "Idle (worker unloaded)"));
 
             const QJsonObject k = o.value(QStringLiteral("kinds")).toObject();
-            m_kindsSummary = i18nc("@info breakdown of indexed images",
-                                   "Photos: %1 · Infographics: %2 · Screenshots: %3 · Documents: %4",
+            const qint64 vidCount = o.value(QStringLiteral("indexedVideos")).toInteger(k.value(QStringLiteral("video")).toInteger());
+            m_kindsSummary = i18nc("@info breakdown of indexed media",
+                                   "Photos: %1 · Videos: %2 · Screenshots: %3 · Documents: %4",
                                    k.value(QStringLiteral("photo")).toInteger(),
-                                   k.value(QStringLiteral("infographic")).toInteger(),
+                                   vidCount,
                                    k.value(QStringLiteral("screenshot")).toInteger(),
                                    k.value(QStringLiteral("document")).toInteger());
             Q_EMIT statusChanged();

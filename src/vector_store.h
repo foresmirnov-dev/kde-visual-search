@@ -10,6 +10,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -21,6 +22,7 @@
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace KdeVisualSearch
 {
@@ -33,19 +35,26 @@ struct PhotoMeta {
     int height = 0;
     PhotoKind kind = PhotoKind::Unknown;
     QString hash;
+    int durationSec = 0; // Non-zero for Video items
+};
+
+struct VideoKeyframe {
+    int timestampSec = 0;
+    QuantizedEmbedding qemb;
 };
 
 struct SearchHit {
     PhotoMeta meta;
     float score = 0.0f;
+    int matchedTimestampSec = -1; // >= 0 for Video matches
 };
 
 struct SearchOptions {
     int limit = 40;
     /// Adaptive floor: results must score >= max(floorScore, topScore - adaptiveGap)
-    float floorScore = 0.045f;
-    float adaptiveGap = 0.045f;
-    /// Empty = default (hide TextureNoise); or filter to specific PhotoKind; includeAll = allow TextureNoise too.
+    float floorScore = 0.080f;
+    float adaptiveGap = 0.024f;
+    /// Empty = default (hide TextureNoise); or filter to specific PhotoKind; includeNoise = allow TextureNoise too.
     std::optional<PhotoKind> kindFilter;
     bool includeNoise = false;
     /// Optional positive terms for lightweight filename/path lexical boost (+0.015).
@@ -66,7 +75,7 @@ struct ParsedVisualQuery {
     bool includeNoise = false;
 };
 
-/// Parses inline filters (`type:photo`, `type:infographic`, `type:screenshot`, `type:document`, `type:all`)
+/// Parses inline filters (`type:photo`, `type:video`, `type:infographic`, `type:screenshot`, `type:document`, `type:all`)
 /// and negative terms (`-screenshot`, `-текст`) from any user query.
 ParsedVisualQuery parseVisualQuery(const QString &rawQuery);
 
@@ -86,6 +95,7 @@ public:
 
     /// Returns true if path is already indexed (or marked skipped/corrupt) with same mtime & size.
     bool isUpToDate(const QString &path, int64_t mtime, int64_t size) const;
+    bool isVideoUpToDate(const QString &path, int64_t mtime, int64_t size) const;
 
     /// Reuse an existing quantized embedding & kind if a renamed/copied file has the same (hash, size).
     std::optional<std::pair<QuantizedEmbedding, PhotoKind>> lookupByHash(const QString &hash, int64_t size) const;
@@ -93,6 +103,10 @@ public:
     bool upsert(const PhotoMeta &meta, const QuantizedEmbedding &qemb, const std::string &modelName);
     bool upsertFloat(const PhotoMeta &meta, const Embedding &emb, const std::string &modelName);
     bool markSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName);
+
+    /// Store a video and its quantized keyframe embeddings in a single SQLite transaction (0 path duplication in RAM).
+    bool upsertVideo(const PhotoMeta &meta, const std::vector<VideoKeyframe> &frames, const std::string &modelName);
+    bool markVideoSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName);
 
     /// Retroactively classify any rows with kind == Unknown using already-stored embeddings (0 vision inference!).
     std::size_t backfillUnknownKinds(const std::function<PhotoKind(const QuantizedEmbedding &)> &classifier);
@@ -106,16 +120,17 @@ public:
     /// Compress legacy 3072-byte float32 rows to 772-byte int8 blobs and VACUUM SQLite.
     std::size_t compactLegacyFloatRows();
 
-    /// Remove deleted files under mounted knownRoots (protects unmounted/empty mountpoints and external roots).
+    /// Remove deleted files (photos + videos) under mounted knownRoots.
     std::size_t pruneMissing(const QStringList &knownRoots = {});
 
-    /// Remove indexed entries under scannedRoots that are no longer in allowedPaths (e.g., newly excluded by advisor).
+    /// Remove indexed entries under scannedRoots that are no longer in allowedPaths.
     std::size_t pruneExcluded(const std::unordered_set<std::string> &allowedPaths, const QStringList &scannedRoots);
+    std::size_t pruneExcludedVideos(const std::unordered_set<std::string> &allowedVideoPaths, const QStringList &scannedRoots);
 
     /// Returns true if any non-TextureNoise image is already indexed in the given directory.
     bool hasNonNoiseInDir(const QString &dirPath) const;
 
-    /// Fast quantized int32 dot-product search with adaptive cutoff, kind filter, near-dup collapse & lexical boost.
+    /// Fast AVX2 quantized dot-product search across photos and/or video keyframes.
     std::vector<SearchHit> search(const Embedding &queryEmb, const SearchOptions &opts = {}) const;
     std::vector<SearchHit> searchQuantized(const QuantizedEmbedding &qQuery, const SearchOptions &opts = {}) const;
 
@@ -125,28 +140,47 @@ public:
                                         const QString &folderPrefix = {}) const;
 
     std::size_t count() const;
+    std::size_t videoCount() const;
+    std::size_t videoFrameCount() const;
     std::size_t countByKind(PhotoKind k) const;
 
 private:
+    struct VideoFrameEntry {
+        uint32_t videoIdx = 0;
+        uint32_t timestampSec = 0;
+        QuantizedEmbedding qemb;
+    };
+
     bool loadCacheLocked();
+    void rebuildKindCountsLocked();
 
     sqlite3 *m_db = nullptr;
+    sqlite3_stmt *m_upsertPhotoStmt = nullptr;
     mutable std::mutex m_mutex;
+
+    // Photos (SoA hot arrays for fast scanning + O(1) kind counts)
     std::vector<PhotoMeta> m_meta;
-    std::vector<QuantizedEmbedding> m_vectors; // 772 bytes per photo -> 4x smaller than float32!
+    std::vector<uint8_t> m_kinds;
+    std::vector<QuantizedEmbedding> m_vectors; // 772 bytes per photo
     std::unordered_map<std::string, std::size_t> m_pathToIdx;
     std::unordered_map<std::string, std::pair<int64_t, int64_t>> m_skipped;
     std::unordered_map<std::string, std::size_t> m_hashToIdx;
-    bool m_hadLegacyFloatRows = false;
+    std::array<std::size_t, 8> m_kindCounts{};
+    std::vector<std::size_t> m_legacyFloatIndices;
+
+    // Videos (1 PhotoMeta per video + compact VideoFrameEntry array: 780 B/frame, 0 path duplication!)
+    std::vector<PhotoMeta> m_videos;
+    std::vector<VideoFrameEntry> m_videoFrames;
+    std::unordered_map<std::string, std::size_t> m_videoPathToIdx;
+    std::unordered_map<std::string, std::pair<int64_t, int64_t>> m_skippedVideos;
 };
 
 /// Shared query execution helper (used by both SearchService daemon and CLI offline fallback).
-/// Supports inline `type:*` filters, `type:all`, pure type browsing, `-term` vector subtraction, and folder scoping.
 std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
                                        const VectorStore &store,
                                        const QString &rawQuery,
                                        int limit,
-                                       float floorScore = 0.045f,
+                                       float floorScore = 0.080f,
                                        std::string *errorOut = nullptr,
                                        const QString &folderPrefix = {});
 

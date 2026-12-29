@@ -31,7 +31,9 @@
 
 #include <sys/stat.h>
 
+#include <future>
 #include <unordered_set>
+#include <vector>
 
 namespace
 {
@@ -60,15 +62,10 @@ ParsedWorkerRequest parseRequest(const QUrl &url)
         return req;
     }
 
-    // Legacy / direct `aisearch:/query` form
     QString host = url.host();
     QString path = url.path();
-    while (path.startsWith(QLatin1Char('/'))) {
-        path.remove(0, 1);
-    }
-    while (path.endsWith(QLatin1Char('/'))) {
-        path.chop(1);
-    }
+    while (path.startsWith(QLatin1Char('/'))) path.remove(0, 1);
+    while (path.endsWith(QLatin1Char('/'))) path.chop(1);
 
     QString combined;
     if (!host.isEmpty() && !path.isEmpty()) {
@@ -84,8 +81,33 @@ ParsedWorkerRequest parseRequest(const QUrl &url)
     return req;
 }
 
-QString localizedKindReason(const QString &kind)
+QString formatTimestamp(int totalSec)
 {
+    if (totalSec < 0) totalSec = 0;
+    const int hrs = totalSec / 3600;
+    const int mins = (totalSec % 3600) / 60;
+    const int secs = totalSec % 60;
+    if (hrs > 0) {
+        return QStringLiteral("%1:%2:%3")
+            .arg(hrs, 2, 10, QLatin1Char('0'))
+            .arg(mins, 2, 10, QLatin1Char('0'))
+            .arg(secs, 2, 10, QLatin1Char('0'));
+    }
+    return QStringLiteral("%1:%2")
+        .arg(mins, 2, 10, QLatin1Char('0'))
+        .arg(secs, 2, 10, QLatin1Char('0'));
+}
+
+QString localizedKindReason(const QString &kind, int timestampSec)
+{
+    if (kind == QLatin1String("video")) {
+        if (timestampSec >= 0) {
+            return i18nc("@info:tooltip reason why video matched with timestamp",
+                         "Matched in video · %1",
+                         formatTimestamp(timestampSec));
+        }
+        return i18nc("@info:tooltip reason why video matched", "Matched in video");
+    }
     if (kind == QLatin1String("photo")) {
         return i18nc("@info:tooltip reason why file matched", "Matched by image content · Photo");
     }
@@ -123,7 +145,6 @@ KIO::UDSEntry createFileEntry(const QFileInfo &fi,
     const QString path = fi.absoluteFilePath();
     KIO::UDSEntry entry;
     entry.fastInsert(KIO::UDSEntry::UDS_NAME, uniqueName);
-    // Keep file names clean and human-readable (no debug ranks or raw cosine scores).
     entry.fastInsert(KIO::UDSEntry::UDS_DISPLAY_NAME, fi.fileName());
     if (!reasonComment.isEmpty()) {
         entry.fastInsert(KIO::UDSEntry::UDS_COMMENT, reasonComment);
@@ -138,8 +159,10 @@ KIO::UDSEntry createFileEntry(const QFileInfo &fi,
     entry.fastInsert(KIO::UDSEntry::UDS_MODIFICATION_TIME, fi.lastModified().toSecsSinceEpoch());
     entry.fastInsert(KIO::UDSEntry::UDS_ACCESS_TIME, fi.lastRead().toSecsSinceEpoch());
     entry.fastInsert(KIO::UDSEntry::UDS_ACCESS, fi.isDir() ? 0555 : 0444);
+    // MatchExtension avoids opening and reading magic headers of 80+ files on every search!
     entry.fastInsert(KIO::UDSEntry::UDS_MIME_TYPE,
-                     fi.isDir() ? QStringLiteral("inode/directory") : mimeDb.mimeTypeForFile(fi).name());
+                     fi.isDir() ? QStringLiteral("inode/directory")
+                                : mimeDb.mimeTypeForFile(fi, QMimeDatabase::MatchExtension).name());
     return entry;
 }
 
@@ -189,67 +212,65 @@ public:
             return uniqueName;
         };
 
-#ifdef HAVE_KF6_BALOO
-        // In unified hybrid mode (Dolphin Ctrl+F), exact Baloo matches (file names, document text, and OCR text)
-        // come FIRST so users always see exact hits immediately alongside visual semantic image matches.
+        struct ExactHit {
+            QString path;
+            QString reason;
+        };
+
+        // Run Baloo/filename exact search in parallel with the semantic visual D-Bus query
+        // so Dolphin Ctrl+F latency is max(Baloo, Visual) instead of Baloo + Visual!
         const bool wantExact = req.hybrid && !req.query.isEmpty() && req.kind.isEmpty();
-        bool usedBaloo = false;
+        std::future<std::vector<ExactHit>> exactFuture;
+#ifdef HAVE_KF6_BALOO
         if (wantExact) {
-            Baloo::IndexerConfig cfg;
-            const bool balooCoversFolder = cfg.fileIndexingEnabled()
-                && (req.folder.isEmpty() || cfg.shouldBeIndexed(req.folder));
-            if (balooCoversFolder) {
-                usedBaloo = true;
-                // Escape Baloo/Xapian syntax characters (`:`, quotes, parens) so plain user text never crashes/mis-parses.
-                QString safeQuery = req.query;
-                safeQuery.replace(QLatin1Char('"'), QLatin1Char(' '));
-                Baloo::Query bq;
-                bq.setSearchString(safeQuery);
-                bq.setLimit(50);
-                if (!req.folder.isEmpty()) {
-                    bq.setIncludeFolder(req.folder);
-                }
-                Baloo::ResultIterator it = bq.exec();
-                while (it.next()) {
-                    const QString path = it.filePath();
-                    if (path.isEmpty() || !seenPaths.insert(path).second) {
-                        continue;
+            const QString queryCopy = req.query;
+            const QString folderCopy = req.folder;
+            exactFuture = std::async(std::launch::async, [queryCopy, folderCopy]() {
+                std::vector<ExactHit> out;
+                Baloo::IndexerConfig cfg;
+                const bool balooCoversFolder = cfg.fileIndexingEnabled()
+                    && (folderCopy.isEmpty() || cfg.shouldBeIndexed(folderCopy));
+                if (balooCoversFolder) {
+                    QString safeQuery = queryCopy;
+                    safeQuery.replace(QLatin1Char('"'), QLatin1Char(' '));
+                    Baloo::Query bq;
+                    bq.setSearchString(safeQuery);
+                    bq.setLimit(50);
+                    if (!folderCopy.isEmpty()) {
+                        bq.setIncludeFolder(folderCopy);
                     }
-                    const QFileInfo fi(path);
-                    if (!fi.exists()) {
-                        continue;
-                    }
+                    Baloo::ResultIterator it = bq.exec();
                     const QString reason = i18nc("@info:tooltip reason why file matched",
                                                  "Matched by file name or text content");
-                    entries.append(createFileEntry(fi, makeUniqueName(fi), reason, nextRank++, mimeDb));
-                }
-            }
-        }
-        // Fallback when Baloo is disabled or does not index the requested local folder (e.g. /tmp or USB drive):
-        // bounded filename scan so Ctrl+F still finds regular files and directories!
-        if (wantExact && !usedBaloo && !req.folder.isEmpty() && QFileInfo::exists(req.folder)) {
-            const QStringList terms = req.query.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
-            QDirIterator dit(req.folder, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-            int visited = 0;
-            int found = 0;
-            while (dit.hasNext() && visited < 4000 && found < 50) {
-                ++visited;
-                const QString path = dit.next();
-                const QFileInfo fi = dit.fileInfo();
-                const QString nameLower = fi.fileName().toLower();
-                bool matchAll = !terms.isEmpty();
-                for (const QString &t : terms) {
-                    if (!nameLower.contains(t)) {
-                        matchAll = false;
-                        break;
+                    while (it.next()) {
+                        const QString p = it.filePath();
+                        if (!p.isEmpty()) {
+                            out.push_back(ExactHit{p, reason});
+                        }
+                    }
+                } else if (!folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
+                    const QStringList terms = queryCopy.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                    QDirIterator dit(folderCopy, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+                    int visited = 0;
+                    const QString reason = i18nc("@info:tooltip reason why file matched", "Matched by file name");
+                    while (dit.hasNext() && visited < 4000 && out.size() < 50) {
+                        ++visited;
+                        const QString p = dit.next();
+                        const QString nameLower = dit.fileInfo().fileName().toLower();
+                        bool matchAll = !terms.isEmpty();
+                        for (const QString &t : terms) {
+                            if (!nameLower.contains(t)) {
+                                matchAll = false;
+                                break;
+                            }
+                        }
+                        if (matchAll) {
+                            out.push_back(ExactHit{p, reason});
+                        }
                     }
                 }
-                if (matchAll && seenPaths.insert(path).second) {
-                    const QString reason = i18nc("@info:tooltip reason why file matched", "Matched by file name");
-                    entries.append(createFileEntry(fi, makeUniqueName(fi), reason, nextRank++, mimeDb));
-                    ++found;
-                }
-            }
+                return out;
+            });
         }
 #endif
 
@@ -267,10 +288,12 @@ public:
                              QDBusConnection::sessionBus());
         iface.setTimeout(30'000);
 
+        QJsonArray visualArray;
+        bool visualServiceOk = false;
         if (iface.isValid()) {
-            // In unified hybrid mode (no kind filter), keep a high visual confidence floor so only strong
-            // semantic image matches mix with exact Baloo/OCR results (prevents drowning exact hits in 100+ slides).
-            const double minScore = (req.hybrid && req.kind.isEmpty()) ? 0.095 : 0.068;
+            visualServiceOk = true;
+            // Tight confidence floor cuts off weak long tails (e.g. non-river images for "река").
+            const double minScore = (req.hybrid && req.kind.isEmpty()) ? 0.095 : 0.082;
             const int maxVisual = (req.hybrid && req.kind.isEmpty()) ? 30 : 80;
             const QDBusReply<QString> reply = iface.call(
                 QStringLiteral("SearchInFolderJson"), visualQuery, req.folder, maxVisual, minScore);
@@ -278,25 +301,43 @@ public:
                 QJsonParseError parseErr;
                 const QJsonDocument doc = QJsonDocument::fromJson(reply.value().toUtf8(), &parseErr);
                 if (parseErr.error == QJsonParseError::NoError && doc.isArray()) {
-                    for (const QJsonValue &val : doc.array()) {
-                        const QJsonObject obj = val.toObject();
-                        const QString path = obj.value(QStringLiteral("path")).toString();
-                        if (path.isEmpty() || !seenPaths.insert(path).second) {
-                            continue;
-                        }
-                        const QFileInfo fi(path);
-                        if (!fi.exists() || !fi.isFile()) {
-                            continue;
-                        }
-                        const QString kind = obj.value(QStringLiteral("kind")).toString();
-                        entries.append(createFileEntry(fi, makeUniqueName(fi), localizedKindReason(kind), nextRank++, mimeDb));
-                    }
+                    visualArray = doc.array();
                 }
             }
-        } else if (!req.hybrid) {
+        }
+
+        // Collect parallel exact hits FIRST so exact filename/OCR results always lead hybrid search.
+        if (exactFuture.valid()) {
+            const auto exactHits = exactFuture.get();
+            for (const auto &eh : exactHits) {
+                if (!seenPaths.insert(eh.path).second) continue;
+                const QFileInfo fi(eh.path);
+                if (!fi.exists()) continue;
+                entries.append(createFileEntry(fi, makeUniqueName(fi), eh.reason, nextRank++, mimeDb));
+            }
+        }
+
+        if (!visualServiceOk && !req.hybrid) {
             return KIO::WorkerResult::fail(
                 KIO::ERR_CANNOT_LAUNCH_PROCESS,
                 i18nc("@info", "Visual Photo Search service (kde-visual-searchd) is not running."));
+        }
+
+        for (const QJsonValue &val : visualArray) {
+            const QJsonObject obj = val.toObject();
+            const QString path = obj.value(QStringLiteral("path")).toString();
+            if (path.isEmpty() || !seenPaths.insert(path).second) {
+                continue;
+            }
+            const QFileInfo fi(path);
+            if (!fi.exists() || !fi.isFile()) {
+                continue;
+            }
+            const QString kind = obj.value(QStringLiteral("kind")).toString();
+            const int tsSec = obj.contains(QStringLiteral("timestampSec"))
+                ? obj.value(QStringLiteral("timestampSec")).toInt(-1)
+                : -1;
+            entries.append(createFileEntry(fi, makeUniqueName(fi), localizedKindReason(kind, tsSec), nextRank++, mimeDb));
         }
 
         listEntries(entries);

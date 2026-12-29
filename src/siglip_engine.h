@@ -34,10 +34,14 @@ enum class PhotoKind : int {
     Screenshot = 3,
     Document = 4,
     TextureNoise = 5,
+    Video = 6,
 };
 
 const char *photoKindName(PhotoKind k);
 std::optional<PhotoKind> parsePhotoKindToken(const QString &tok);
+
+/// Fast runtime-dispatched AVX2 (with portable scalar fallback) int8[768] dot product.
+int32_t dotInt8Raw(const int8_t *a, const int8_t *b) noexcept;
 
 /// Compact 4x quantized embedding (float32 scale + int8[768] = 772 bytes vs 3072 bytes float32).
 struct QuantizedEmbedding {
@@ -45,7 +49,10 @@ struct QuantizedEmbedding {
     std::array<int8_t, kEmbeddingDim> q{};
 
     static QuantizedEmbedding quantize(const Embedding &emb);
-    float dotWith(const QuantizedEmbedding &other) const;
+    inline float dotWith(const QuantizedEmbedding &other) const noexcept
+    {
+        return static_cast<float>(dotInt8Raw(q.data(), other.q.data())) * (scale * other.scale);
+    }
     float dotWithFloat(const Embedding &other) const;
 };
 
@@ -69,6 +76,8 @@ public:
 
     bool ensureTokenizerLoaded(std::string *errorOut = nullptr) noexcept;
     std::optional<Embedding> encodeImage(const QImage &image, std::string *errorOut = nullptr) noexcept;
+    /// Direct zero-copy fast path for pre-scaled 224x224 RGB24 frames (e.g. from libswscale video keyframes).
+    std::optional<Embedding> encodeRgb224(const uint8_t *rgb24, int strideBytes, std::string *errorOut = nullptr) noexcept;
     /// Encodes a text query (with 100-entry LRU cache to eliminate repeat latency).
     std::optional<Embedding> encodeText(const QString &query, std::string *errorOut = nullptr) noexcept;
 

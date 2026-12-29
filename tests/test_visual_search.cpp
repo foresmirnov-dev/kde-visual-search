@@ -262,9 +262,53 @@ int main(int argc, char **argv)
         require(lines[0].contains("\"ok\":true"), "Worker failed on valid image");
         require(lines[1].contains("\"ok\":false"), "Worker should mark corrupt image as ok:false");
         std::cout << "[10] Isolated worker end-to-end (valid + corrupt file) passed\n";
+
+        // [11] Verify video keyframe indexing & search via isolated worker (libavformat seek + SigLIP2)
+        const QString testVid = tmp.filePath(QStringLiteral("sample_clip.mp4"));
+        QProcess ff;
+        ff.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"),
+                  QStringLiteral("-i"), QStringLiteral("testsrc=duration=6:size=320x240:rate=10"),
+                  QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-g"), QStringLiteral("10"),
+                  QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"), testVid});
+        if (ff.waitForFinished(15000) && ff.exitCode() == 0 && QFileInfo::exists(testVid)) {
+            QProcess vwp;
+            vwp.setProcessChannelMode(QProcess::SeparateChannels);
+            vwp.start(workerBin, QStringList{});
+            require(vwp.waitForStarted(5000), "Failed starting worker for video test");
+            vwp.write(QStringLiteral("{\"path\":\"%1\",\"media\":\"video\"}\n{\"cmd\":\"quit\"}\n").arg(testVid).toUtf8());
+            vwp.closeWriteChannel();
+            require(vwp.waitForFinished(30000), "Worker did not finish video extraction");
+            const QByteArray vLine = vwp.readAllStandardOutput().trimmed();
+            require(vLine.contains("\"ok\":true") && vLine.contains("\"frames\":["),
+                    "Worker failed video keyframe extraction: " + vLine.toStdString());
+
+            // Also verify VectorStore video storage + type:video search + timestamp return
+            PhotoMeta vm;
+            vm.path = testVid;
+            vm.mtime = 500;
+            vm.size = QFileInfo(testVid).size();
+            vm.durationSec = 6;
+            vm.width = 320;
+            vm.height = 240;
+            vm.kind = PhotoKind::Video;
+            const VideoKeyframe kf1{2, QuantizedEmbedding::quantize(*embUi)};
+            const VideoKeyframe kf2{5, QuantizedEmbedding::quantize(*embGray)};
+            require(store.upsertVideo(vm, {kf1, kf2}, engine.modelName()), "upsertVideo failed");
+            require(store.videoCount() == 1 && store.videoFrameCount() == 2, "videoCount/videoFrameCount mismatch");
+
+            SearchOptions vidOpts;
+            vidOpts.kindFilter = PhotoKind::Video;
+            vidOpts.floorScore = 0.5f;
+            const auto vidHits = store.search(*embUi, vidOpts);
+            require(vidHits.size() == 1 && vidHits[0].meta.path == testVid && vidHits[0].matchedTimestampSec == 2,
+                    "Video keyframe search or best timestamp mismatch");
+            std::cout << "[11] Video keyframe extraction (libavformat), VectorStore storage & timestamp search passed\n";
+        }
     }
 
     engine.releaseAllSessions();
-    std::cout << "ALL KDE VISUAL SEARCH V4 TESTS PASSED!\n";
+    std::cout << "ALL KDE VISUAL SEARCH V5 TESTS PASSED!\n";
     return 0;
 }

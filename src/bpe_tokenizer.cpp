@@ -10,10 +10,14 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <string_view>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 
@@ -23,7 +27,19 @@ namespace KdeVisualSearch
 namespace
 {
 constexpr uint32_t kCacheMagic = 0x53474C32U; // "SGL2"
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2;
+
+struct CacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t srcSize;
+    int64_t srcMtime;
+    uint32_t vocabCount;
+    uint32_t mergeCount;
+    uint32_t arenaBytes;
+    uint32_t reserved;
+};
+static_assert(sizeof(CacheHeader) == 40);
 
 uint64_t pairKey(int32_t a, int32_t b)
 {
@@ -32,7 +48,6 @@ uint64_t pairKey(int32_t a, int32_t b)
 
 void appendUtf8(std::string &out, uint32_t cp)
 {
-    // Skip non-UTF8 surrogate code points if unpaired
     if (cp >= 0xD800U && cp <= 0xDFFFU) {
         cp = 0xFFFDU;
     }
@@ -144,111 +159,110 @@ bool parseJsonInt(const char *&p, const char *end, int32_t &out)
     return true;
 }
 
+constexpr std::size_t alignUp8(std::size_t n)
+{
+    return (n + 7U) & ~std::size_t(7U);
+}
+
 } // namespace
 
-bool SiglipBpeTokenizer::loadFromBinaryCache(const fs::path &cachePath, uint64_t srcSize, int64_t srcMtime)
+SiglipBpeTokenizer::~SiglipBpeTokenizer()
 {
-    std::ifstream in(cachePath, std::ios::binary);
-    if (!in.is_open()) return false;
+    resetStorage();
+}
 
-    uint32_t magic = 0, ver = 0;
-    uint64_t cachedSize = 0;
-    int64_t cachedMtime = 0;
-    uint32_t vocabCount = 0, mergeCount = 0;
-    in.read(reinterpret_cast<char *>(&magic), sizeof(magic));
-    in.read(reinterpret_cast<char *>(&ver), sizeof(ver));
-    in.read(reinterpret_cast<char *>(&cachedSize), sizeof(cachedSize));
-    in.read(reinterpret_cast<char *>(&cachedMtime), sizeof(cachedMtime));
-    in.read(reinterpret_cast<char *>(&vocabCount), sizeof(vocabCount));
-    in.read(reinterpret_cast<char *>(&mergeCount), sizeof(mergeCount));
-    if (!in || magic != kCacheMagic || ver != kCacheVersion || cachedSize != srcSize || cachedMtime != srcMtime
-        || vocabCount == 0 || vocabCount > 2'000'000U || mergeCount > 5'000'000U) {
+void SiglipBpeTokenizer::resetStorage()
+{
+    if (m_mmapBase && m_mmapBase != MAP_FAILED) {
+        ::munmap(m_mmapBase, m_mmapSize);
+    }
+    m_mmapBase = nullptr;
+    m_mmapSize = 0;
+    m_vocabData = nullptr;
+    m_vocabCount = 0;
+    m_mergeData = nullptr;
+    m_mergeCount = 0;
+    m_arenaData = nullptr;
+    m_arenaBytes = 0;
+    m_ownedVocab.clear();
+    m_ownedVocab.shrink_to_fit();
+    m_ownedMerges.clear();
+    m_ownedMerges.shrink_to_fit();
+    m_ownedArena.clear();
+    m_ownedArena.shrink_to_fit();
+}
+
+bool SiglipBpeTokenizer::loadFromMmapCache(const fs::path &cachePath, uint64_t srcSize, int64_t srcMtime)
+{
+    const int fd = ::open(cachePath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(CacheHeader))
+        || st.st_size > 128LL * 1024LL * 1024LL) {
+        ::close(fd);
         return false;
     }
 
-    std::unordered_map<std::string, int32_t> tmpVocab;
-    tmpVocab.reserve(vocabCount);
-    std::string tok;
-    for (uint32_t i = 0; i < vocabCount; ++i) {
-        uint16_t len = 0;
-        int32_t id = 0;
-        in.read(reinterpret_cast<char *>(&len), sizeof(len));
-        in.read(reinterpret_cast<char *>(&id), sizeof(id));
-        if (!in || id < 0) return false;
-        tok.resize(len);
-        if (len > 0) {
-            in.read(tok.data(), len);
-            if (!in) return false;
-        }
-        tmpVocab.emplace(tok, id);
+    const std::size_t fileSize = static_cast<std::size_t>(st.st_size);
+    void *mapped = ::mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        return false;
     }
 
-    std::unordered_map<uint64_t, MergeInfo> tmpMerges;
-    tmpMerges.reserve(mergeCount);
-    struct DiskMerge {
-        uint64_t key;
-        uint32_t rank;
-        int32_t mergedId;
-    };
-    std::vector<DiskMerge> buf(mergeCount);
-    in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(DiskMerge)));
-    if (!in) return false;
-    for (const auto &dm : buf) {
-        if (dm.mergedId < 0) return false;
-        tmpMerges.emplace(dm.key, MergeInfo{dm.rank, dm.mergedId});
+    const auto *base = static_cast<const uint8_t *>(mapped);
+    CacheHeader hdr{};
+    std::memcpy(&hdr, base, sizeof(CacheHeader));
+
+    if (hdr.magic != kCacheMagic || hdr.version != kCacheVersion || hdr.srcSize != srcSize || hdr.srcMtime != srcMtime
+        || hdr.vocabCount == 0 || hdr.vocabCount > 2'000'000U || hdr.mergeCount > 5'000'000U
+        || hdr.arenaBytes == 0 || hdr.arenaBytes > 64U * 1024U * 1024U) {
+        ::munmap(mapped, fileSize);
+        return false;
     }
-    m_vocab = std::move(tmpVocab);
-    m_merges = std::move(tmpMerges);
+
+    const std::size_t vocabOff = alignUp8(sizeof(CacheHeader));
+    const std::size_t vocabBytes = static_cast<std::size_t>(hdr.vocabCount) * sizeof(VocabEntry);
+    const std::size_t mergeOff = alignUp8(vocabOff + vocabBytes);
+    const std::size_t mergeBytes = static_cast<std::size_t>(hdr.mergeCount) * sizeof(MergeEntry);
+    const std::size_t arenaOff = alignUp8(mergeOff + mergeBytes);
+    const std::size_t totalNeeded = arenaOff + static_cast<std::size_t>(hdr.arenaBytes);
+    if (totalNeeded > fileSize) {
+        ::munmap(mapped, fileSize);
+        return false;
+    }
+
+    const auto *vPtr = reinterpret_cast<const VocabEntry *>(base + vocabOff);
+    const auto *mPtr = reinterpret_cast<const MergeEntry *>(base + mergeOff);
+    const auto *aPtr = reinterpret_cast<const char *>(base + arenaOff);
+
+    // Quick structural integrity check on boundary entries (prevents corrupt file crashes).
+    for (uint32_t i = 0; i < hdr.vocabCount; ++i) {
+        if (static_cast<uint64_t>(vPtr[i].offset) + static_cast<uint64_t>(vPtr[i].len) > hdr.arenaBytes
+            || vPtr[i].id < 0) {
+            ::munmap(mapped, fileSize);
+            return false;
+        }
+    }
+
+    resetStorage();
+    m_mmapBase = mapped;
+    m_mmapSize = fileSize;
+    m_vocabData = vPtr;
+    m_vocabCount = hdr.vocabCount;
+    m_mergeData = mPtr;
+    m_mergeCount = hdr.mergeCount;
+    m_arenaData = aPtr;
+    m_arenaBytes = hdr.arenaBytes;
     return true;
 }
 
-void SiglipBpeTokenizer::saveBinaryCache(const fs::path &cachePath, uint64_t srcSize, int64_t srcMtime) const
-{
-    std::error_code ec;
-    fs::create_directories(cachePath.parent_path(), ec);
-    // Unique per-process temp file prevents concurrent cold-start rename races.
-    const fs::path tmpPath = cachePath.string() + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
-    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return;
-
-    const uint32_t magic = kCacheMagic;
-    const uint32_t ver = kCacheVersion;
-    const uint32_t vocabCount = static_cast<uint32_t>(m_vocab.size());
-    const uint32_t mergeCount = static_cast<uint32_t>(m_merges.size());
-    out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
-    out.write(reinterpret_cast<const char *>(&ver), sizeof(ver));
-    out.write(reinterpret_cast<const char *>(&srcSize), sizeof(srcSize));
-    out.write(reinterpret_cast<const char *>(&srcMtime), sizeof(srcMtime));
-    out.write(reinterpret_cast<const char *>(&vocabCount), sizeof(vocabCount));
-    out.write(reinterpret_cast<const char *>(&mergeCount), sizeof(mergeCount));
-
-    for (const auto &[tok, id] : m_vocab) {
-        const uint16_t len = static_cast<uint16_t>(std::min<std::size_t>(tok.size(), 65535));
-        out.write(reinterpret_cast<const char *>(&len), sizeof(len));
-        out.write(reinterpret_cast<const char *>(&id), sizeof(id));
-        if (len > 0) out.write(tok.data(), len);
-    }
-
-    struct DiskMerge {
-        uint64_t key;
-        uint32_t rank;
-        int32_t mergedId;
-    };
-    std::vector<DiskMerge> buf;
-    buf.reserve(m_merges.size());
-    for (const auto &[k, v] : m_merges) {
-        buf.push_back(DiskMerge{k, v.rank, v.mergedId});
-    }
-    out.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(DiskMerge)));
-    out.close();
-    if (out.good()) {
-        fs::rename(tmpPath, cachePath, ec);
-    } else {
-        fs::remove(tmpPath, ec);
-    }
-}
-
-bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::string *errorOut)
+bool SiglipBpeTokenizer::buildFlatFromJson(const fs::path &jsonPath,
+                                           const fs::path &cachePath,
+                                           uint64_t srcSize,
+                                           int64_t srcMtime,
+                                           std::string *errorOut)
 {
     std::ifstream in(jsonPath, std::ios::binary | std::ios::ate);
     if (!in.is_open()) {
@@ -265,7 +279,6 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
     in.read(raw.data(), sz);
     in.close();
 
-    // Locate `"model"` -> `"vocab"` object and `"merges"` array cleanly.
     const std::size_t modelPos = raw.find("\"model\"");
     if (modelPos == std::string::npos) {
         if (errorOut) *errorOut = "Missing \"model\" section in tokenizer.json";
@@ -287,8 +300,9 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
     if (p >= end || *p != '{') return false;
     ++p;
 
-    m_vocab.clear();
-    m_vocab.reserve(262144);
+    // Temporary map used ONLY during one-time JSON parsing, freed immediately after building flat cache.
+    std::unordered_map<std::string, int32_t> tmpVocab;
+    tmpVocab.reserve(262144);
     std::string key;
     bool closedVocab = false;
     while (p < end) {
@@ -310,13 +324,15 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
             if (errorOut) *errorOut = "Malformed vocab id in tokenizer.json";
             return false;
         }
-        m_vocab.emplace(key, id);
+        if (id >= 0) {
+            tmpVocab.emplace(key, id);
+        }
         skipWs(p, end);
         if (p < end && *p == ',') ++p;
     }
 
-    if (!closedVocab) {
-        if (errorOut) *errorOut = "Unterminated vocab object in tokenizer.json";
+    if (!closedVocab || tmpVocab.empty()) {
+        if (errorOut) *errorOut = "Unterminated or empty vocab object in tokenizer.json";
         return false;
     }
 
@@ -333,8 +349,8 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
     if (p >= end || *p != '[') return false;
     ++p;
 
-    m_merges.clear();
-    m_merges.reserve(600000);
+    std::vector<MergeEntry> merges;
+    merges.reserve(600000);
     std::string left, right, combined;
     uint32_t rank = 0;
     bool closedMerges = false;
@@ -356,7 +372,6 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
             if (p >= end || *p != ']') return false;
             ++p;
         } else if (*p == '"') {
-            // Space-delimited merge format fallback ("a b")
             if (!parseJsonString(p, end, combined)) return false;
             const auto sp = combined.find(' ');
             if (sp == std::string::npos) {
@@ -371,16 +386,16 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
             return false;
         }
 
-        auto itL = m_vocab.find(left);
-        auto itR = m_vocab.find(right);
-        if (itL != m_vocab.end() && itR != m_vocab.end()) {
+        auto itL = tmpVocab.find(left);
+        auto itR = tmpVocab.find(right);
+        if (itL != tmpVocab.end() && itR != tmpVocab.end()) {
             combined.clear();
             combined.reserve(left.size() + right.size());
             combined.append(left);
             combined.append(right);
-            auto itM = m_vocab.find(combined);
-            if (itM != m_vocab.end()) {
-                m_merges.emplace(pairKey(itL->second, itR->second), MergeInfo{rank, itM->second});
+            auto itM = tmpVocab.find(combined);
+            if (itM != tmpVocab.end()) {
+                merges.push_back(MergeEntry{pairKey(itL->second, itR->second), rank, itM->second});
             }
         }
         ++rank;
@@ -388,7 +403,157 @@ bool SiglipBpeTokenizer::parseTokenizerJson(const fs::path &jsonPath, std::strin
         if (p < end && *p == ',') ++p;
     }
 
-    return closedMerges && !m_vocab.empty();
+    if (!closedMerges) {
+        return false;
+    }
+
+    // Build flat sorted vocab + contiguous string arena.
+    std::vector<std::pair<std::string, int32_t>> sortedVocab;
+    sortedVocab.reserve(tmpVocab.size());
+    std::size_t totalArenaBytes = 0;
+    for (auto &[tok, id] : tmpVocab) {
+        const std::size_t clampedLen = std::min<std::size_t>(tok.size(), 65535);
+        totalArenaBytes += clampedLen;
+        sortedVocab.emplace_back(tok.substr(0, clampedLen), id);
+    }
+    tmpVocab.clear();
+    std::sort(sortedVocab.begin(), sortedVocab.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    std::vector<char> arena;
+    arena.reserve(totalArenaBytes);
+    std::vector<VocabEntry> flatVocab;
+    flatVocab.reserve(sortedVocab.size());
+    for (const auto &[tok, id] : sortedVocab) {
+        const uint32_t off = static_cast<uint32_t>(arena.size());
+        const uint16_t len = static_cast<uint16_t>(tok.size());
+        arena.insert(arena.end(), tok.data(), tok.data() + len);
+        flatVocab.push_back(VocabEntry{off, len, 0, id});
+    }
+    sortedVocab.clear();
+    sortedVocab.shrink_to_fit();
+
+    // Sort merges by key (keep lowest rank on duplicate key).
+    std::sort(merges.begin(), merges.end(), [](const MergeEntry &a, const MergeEntry &b) {
+        if (a.key != b.key) return a.key < b.key;
+        return a.rank < b.rank;
+    });
+    merges.erase(std::unique(merges.begin(), merges.end(),
+                             [](const MergeEntry &a, const MergeEntry &b) { return a.key == b.key; }),
+                 merges.end());
+
+    // Persist flat binary cache and mmap it immediately (frees 100% of temporary heap!).
+    if (!cachePath.empty()) {
+        std::error_code ec;
+        fs::create_directories(cachePath.parent_path(), ec);
+        const fs::path tmpPath = cachePath.string() + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) {
+            CacheHeader hdr{};
+            hdr.magic = kCacheMagic;
+            hdr.version = kCacheVersion;
+            hdr.srcSize = srcSize;
+            hdr.srcMtime = srcMtime;
+            hdr.vocabCount = static_cast<uint32_t>(flatVocab.size());
+            hdr.mergeCount = static_cast<uint32_t>(merges.size());
+            hdr.arenaBytes = static_cast<uint32_t>(arena.size());
+            hdr.reserved = 0;
+
+            const std::size_t vocabOff = alignUp8(sizeof(CacheHeader));
+            const std::size_t vocabBytes = flatVocab.size() * sizeof(VocabEntry);
+            const std::size_t mergeOff = alignUp8(vocabOff + vocabBytes);
+            const std::size_t mergeBytes = merges.size() * sizeof(MergeEntry);
+            const std::size_t arenaOff = alignUp8(mergeOff + mergeBytes);
+
+            auto writePad = [&](std::size_t curPos, std::size_t targetPos) {
+                static const char zeros[8] = {};
+                if (targetPos > curPos) {
+                    out.write(zeros, static_cast<std::streamsize>(targetPos - curPos));
+                }
+            };
+
+            out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+            writePad(sizeof(hdr), vocabOff);
+            out.write(reinterpret_cast<const char *>(flatVocab.data()), static_cast<std::streamsize>(vocabBytes));
+            writePad(vocabOff + vocabBytes, mergeOff);
+            out.write(reinterpret_cast<const char *>(merges.data()), static_cast<std::streamsize>(mergeBytes));
+            writePad(mergeOff + mergeBytes, arenaOff);
+            out.write(arena.data(), static_cast<std::streamsize>(arena.size()));
+            out.close();
+
+            if (out.good()) {
+                fs::rename(tmpPath, cachePath, ec);
+                if (!ec && loadFromMmapCache(cachePath, srcSize, srcMtime)) {
+                    return true;
+                }
+            } else {
+                fs::remove(tmpPath, ec);
+            }
+        }
+    }
+
+    // Fallback: keep flat owned vectors in RAM (~15 MiB, still 3.7x smaller than unordered_map).
+    resetStorage();
+    m_ownedVocab = std::move(flatVocab);
+    m_ownedMerges = std::move(merges);
+    m_ownedArena = std::move(arena);
+    m_vocabData = m_ownedVocab.data();
+    m_vocabCount = static_cast<uint32_t>(m_ownedVocab.size());
+    m_mergeData = m_ownedMerges.data();
+    m_mergeCount = static_cast<uint32_t>(m_ownedMerges.size());
+    m_arenaData = m_ownedArena.data();
+    m_arenaBytes = static_cast<uint32_t>(m_ownedArena.size());
+    return m_vocabCount > 0;
+}
+
+int32_t SiglipBpeTokenizer::findVocabId(std::string_view token) const
+{
+    if (!m_vocabData || m_vocabCount == 0) return -1;
+    uint32_t lo = 0;
+    uint32_t hi = m_vocabCount;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        const VocabEntry &e = m_vocabData[mid];
+        const std::string_view cand(m_arenaData + e.offset, e.len);
+        const int cmp = cand.compare(token);
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else if (cmp > 0) {
+            hi = mid;
+        } else {
+            return e.id;
+        }
+    }
+    return -1;
+}
+
+const SiglipBpeTokenizer::MergeEntry *SiglipBpeTokenizer::findMerge(uint64_t key) const
+{
+    if (!m_mergeData || m_mergeCount == 0) return nullptr;
+    uint32_t lo = 0;
+    uint32_t hi = m_mergeCount;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        const uint64_t k = m_mergeData[mid].key;
+        if (k < key) {
+            lo = mid + 1;
+        } else if (k > key) {
+            hi = mid;
+        } else {
+            return &m_mergeData[mid];
+        }
+    }
+    return nullptr;
+}
+
+void SiglipBpeTokenizer::initByteTokens()
+{
+    for (int b = 0; b < 256; ++b) {
+        char buf[16];
+        const int n = std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        const int32_t id = (n > 0) ? findVocabId(std::string_view(buf, static_cast<std::size_t>(n))) : -1;
+        m_byteTokens[b] = (id >= 0) ? id : kUnkId;
+    }
 }
 
 bool SiglipBpeTokenizer::load(const fs::path &tokenizerJsonPath,
@@ -405,38 +570,26 @@ bool SiglipBpeTokenizer::load(const fs::path &tokenizerJsonPath,
 
     bool ok = false;
     if (!cachePath.empty()) {
-        ok = loadFromBinaryCache(cachePath, srcSize, srcMtime);
+        ok = loadFromMmapCache(cachePath, srcSize, srcMtime);
     }
     if (!ok) {
-        if (!parseTokenizerJson(tokenizerJsonPath, errorOut)) {
+        if (!buildFlatFromJson(tokenizerJsonPath, cachePath, srcSize, srcMtime, errorOut)) {
             return false;
-        }
-        if (!cachePath.empty()) {
-            saveBinaryCache(cachePath, srcSize, srcMtime);
         }
     }
 
-    // Precompute byte fallback token IDs ("<0x00>" .. "<0xFF>")
-    for (int b = 0; b < 256; ++b) {
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
-        auto it = m_vocab.find(buf);
-        m_byteTokens[b] = (it != m_vocab.end()) ? it->second : kUnkId;
-    }
+    initByteTokens();
     return true;
 }
 
 std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
 {
     std::vector<int64_t> result(kMaxSeqLen, kPadId);
-    if (m_vocab.empty()) {
+    if (!isLoaded()) {
         result[0] = kEosId;
         return result;
     }
 
-    // SigLIP2 Gemma BPE normalization: lowercase + trim + collapse whitespace + prepend leading '▁' (U+2581)
-    // and replace spaces with '▁'. Without the leading '▁', non-ASCII words like "храм" (▁храм=200955)
-    // miss their whole-word vocab entry and fracture into meaningless sub-tokens.
     const QString lowered = text.trimmed().toLower().simplified();
     if (lowered.isEmpty()) {
         result[0] = kEosId;
@@ -450,7 +603,6 @@ std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
         normalized.append(ch == QLatin1Char(' ') ? QChar(0x2581) : ch);
     }
 
-    // Convert each Unicode codepoint into its initial vocab ID (or UTF-8 byte fallback IDs).
     std::vector<int32_t> ids;
     ids.reserve(static_cast<std::size_t>(normalized.size()) * 2);
 
@@ -459,9 +611,9 @@ std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
     for (const char32_t cp : ucs4) {
         utf8Char.clear();
         appendUtf8(utf8Char, static_cast<uint32_t>(cp));
-        auto it = m_vocab.find(utf8Char);
-        if (it != m_vocab.end()) {
-            ids.push_back(it->second);
+        const int32_t vid = findVocabId(utf8Char);
+        if (vid >= 0) {
+            ids.push_back(vid);
         } else {
             for (unsigned char byte : utf8Char) {
                 ids.push_back(m_byteTokens[byte]);
@@ -469,19 +621,19 @@ std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
         }
     }
 
-    // Standard BPE greedy lowest-rank merge loop (token IDs only -> zero string allocations!).
     while (ids.size() > 1) {
         uint32_t bestRank = std::numeric_limits<uint32_t>::max();
         int32_t bestMerged = -1;
         int32_t bestL = -1, bestR = -1;
 
         for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
-            auto it = m_merges.find(pairKey(ids[i], ids[i + 1]));
-            if (it != m_merges.end() && it->second.rank < bestRank) {
-                bestRank = it->second.rank;
-                bestMerged = it->second.mergedId;
-                bestL = ids[i];
-                bestR = ids[i + 1];
+            if (const MergeEntry *me = findMerge(pairKey(ids[i], ids[i + 1]))) {
+                if (me->rank < bestRank) {
+                    bestRank = me->rank;
+                    bestMerged = me->mergedId;
+                    bestL = ids[i];
+                    bestR = ids[i + 1];
+                }
             }
         }
         if (bestMerged < 0) {

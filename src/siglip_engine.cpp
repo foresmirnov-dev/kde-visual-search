@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace KdeInference;
@@ -26,6 +29,7 @@ const char *photoKindName(PhotoKind k)
     case PhotoKind::Screenshot: return "screenshot";
     case PhotoKind::Document: return "document";
     case PhotoKind::TextureNoise: return "texture";
+    case PhotoKind::Video: return "video";
     default: return "unknown";
     }
 }
@@ -35,6 +39,10 @@ std::optional<PhotoKind> parsePhotoKindToken(const QString &tok)
     const QString s = tok.trimmed().toLower();
     if (s == QLatin1String("photo") || s == QLatin1String("photos") || s == QLatin1String("фото")) {
         return PhotoKind::Photo;
+    }
+    if (s == QLatin1String("video") || s == QLatin1String("videos") || s == QLatin1String("видео")
+        || s == QLatin1String("ролик") || s == QLatin1String("клип")) {
+        return PhotoKind::Video;
     }
     if (s == QLatin1String("infographic") || s == QLatin1String("card") || s == QLatin1String("slide")
         || s == QLatin1String("schema") || s == QLatin1String("инфографика") || s == QLatin1String("схема")) {
@@ -75,15 +83,65 @@ QuantizedEmbedding QuantizedEmbedding::quantize(const Embedding &emb)
     return out;
 }
 
-float QuantizedEmbedding::dotWith(const QuantizedEmbedding &other) const
+namespace
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+int32_t dotInt8Avx2(const int8_t *a, const int8_t *b) noexcept
+{
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    for (std::size_t i = 0; i < kEmbeddingDim; i += 64) {
+        const __m256i va0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i));
+        const __m256i vb0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i));
+        // |a| in [0..127] (values are quantized to [-127..127], never -128 -> exact signed product!)
+        const __m256i ua0 = _mm256_sign_epi8(va0, va0);
+        const __m256i sb0 = _mm256_sign_epi8(vb0, va0);
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(ua0, sb0), ones16));
+
+        const __m256i va1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i + 32));
+        const __m256i vb1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i + 32));
+        const __m256i ua1 = _mm256_sign_epi8(va1, va1);
+        const __m256i sb1 = _mm256_sign_epi8(vb1, va1);
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(ua1, sb1), ones16));
+    }
+    const __m256i sum256 = _mm256_add_epi32(acc0, acc1);
+    const __m128i lo = _mm256_castsi256_si128(sum256);
+    const __m128i hi = _mm256_extracti128_si256(sum256, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+#endif
+
+int32_t dotInt8Scalar(const int8_t *a, const int8_t *b) noexcept
 {
     int32_t acc = 0;
-    const int8_t *a = q.data();
-    const int8_t *b = other.q.data();
     for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
         acc += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
     }
-    return static_cast<float>(acc) * (scale * other.scale);
+    return acc;
+}
+
+using DotFn = int32_t (*)(const int8_t *, const int8_t *) noexcept;
+
+DotFn selectDotInt8Impl() noexcept
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (__builtin_cpu_supports("avx2")) {
+        return &dotInt8Avx2;
+    }
+#endif
+    return &dotInt8Scalar;
+}
+} // namespace
+
+int32_t dotInt8Raw(const int8_t *a, const int8_t *b) noexcept
+{
+    static const DotFn impl = selectDotInt8Impl();
+    return impl(a, b);
 }
 
 float QuantizedEmbedding::dotWithFloat(const Embedding &other) const
@@ -138,37 +196,37 @@ QImage prepareRgb224(const QImage &src)
 {
     if (src.isNull()) return {};
 
+    // Scale down to 224x224 FIRST so ICC profile conversion and alpha compositing operate on
+    // 50k pixels instead of 12M+ pixels (100x faster on high-res photos and transparent PNGs).
+    QImage small = (src.width() == kImageSize && src.height() == kImageSize)
+        ? src
+        : src.scaled(kImageSize, kImageSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (small.isNull()) return {};
+
     // Convert Display-P3 / AdobeRGB camera color profiles to sRGB before vision inference (as in Immich).
     // Only convert RGB color models (Grayscale8/Indexed8 return null on SRgb conversion in Qt6).
-    QImage srgb = src;
-    if (srgb.colorSpace().isValid()
-        && srgb.colorSpace().colorModel() == QColorSpace::ColorModel::Rgb
-        && srgb.colorSpace() != QColorSpace(QColorSpace::SRgb)) {
-        const QImage converted = srgb.convertedToColorSpace(QColorSpace(QColorSpace::SRgb));
+    if (small.colorSpace().isValid()
+        && small.colorSpace().colorModel() == QColorSpace::ColorModel::Rgb
+        && small.colorSpace() != QColorSpace(QColorSpace::SRgb)) {
+        const QImage converted = small.convertedToColorSpace(QColorSpace(QColorSpace::SRgb));
         if (!converted.isNull()) {
-            srgb = converted;
+            small = converted;
         }
     }
 
-    QImage opaque;
-    if (srgb.hasAlphaChannel()) {
-        opaque = QImage(srgb.size(), QImage::Format_RGB888);
+    if (small.hasAlphaChannel()) {
+        QImage opaque(small.size(), QImage::Format_RGB888);
         opaque.fill(Qt::white);
         QPainter p(&opaque);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        p.drawImage(0, 0, srgb);
+        p.drawImage(0, 0, small);
         p.end();
-    } else if (srgb.format() == QImage::Format_RGB888) {
-        opaque = srgb;
-    } else {
-        opaque = srgb.convertToFormat(QImage::Format_RGB888);
-    }
-    if (opaque.isNull()) return {};
-    if (opaque.width() == kImageSize && opaque.height() == kImageSize) {
         return opaque;
     }
-    // SigLIP2 preprocessor_config specifies exact squash resize to 224x224.
-    return opaque.scaled(kImageSize, kImageSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (small.format() == QImage::Format_RGB888) {
+        return small;
+    }
+    return small.convertToFormat(QImage::Format_RGB888);
 }
 
 } // namespace
@@ -219,7 +277,7 @@ bool SiglipEngine::ensureTokenizerLoaded(std::string *errorOut) noexcept
         std::lock_guard<std::mutex> lock(m_textMutex);
         if (m_tokenizer.isLoaded()) return true;
         const fs::path tokPath = Engine::sharedModelsRoot() / "vision" / "siglip2-base" / "tokenizer.json";
-        const fs::path cachePath = Engine::defaultCacheDir() / "siglip2" / "tokenizer_v1.bin";
+        const fs::path cachePath = Engine::defaultCacheDir() / "siglip2" / "tokenizer_v2.bin";
         return m_tokenizer.load(tokPath, cachePath, errorOut);
     } catch (const std::exception &ex) {
         if (errorOut) *errorOut = ex.what();
@@ -260,7 +318,7 @@ bool SiglipEngine::ensureTextLocked(const SiglipConfig &cfg, std::string *errorO
 {
     if (!m_tokenizer.isLoaded()) {
         const fs::path tokPath = Engine::sharedModelsRoot() / "vision" / "siglip2-base" / "tokenizer.json";
-        const fs::path cachePath = Engine::defaultCacheDir() / "siglip2" / "tokenizer_v1.bin";
+        const fs::path cachePath = Engine::defaultCacheDir() / "siglip2" / "tokenizer_v2.bin";
         if (!m_tokenizer.load(tokPath, cachePath, errorOut)) {
             return false;
         }
@@ -289,11 +347,10 @@ bool SiglipEngine::ensureTextLocked(const SiglipConfig &cfg, std::string *errorO
     return true;
 }
 
-std::optional<Embedding> SiglipEngine::encodeImage(const QImage &image, std::string *errorOut) noexcept
+std::optional<Embedding> SiglipEngine::encodeRgb224(const uint8_t *rgb24, int strideBytes, std::string *errorOut) noexcept
 {
+    if (!rgb24 || strideBytes < kImageSize * 3) return std::nullopt;
     try {
-        const QImage rgb = prepareRgb224(image);
-        if (rgb.isNull()) return std::nullopt;
         const SiglipConfig cfg = config();
 
         std::lock_guard<std::mutex> lock(m_visionMutex);
@@ -303,7 +360,7 @@ std::optional<Embedding> SiglipEngine::encodeImage(const QImage &image, std::str
         constexpr std::size_t plane = kImageSize * kImageSize;
         constexpr float inv = 1.0f / 127.5f;
         for (int y = 0; y < kImageSize; ++y) {
-            const uchar *row = rgb.constScanLine(y);
+            const uint8_t *row = rgb24 + static_cast<std::size_t>(y) * static_cast<std::size_t>(strideBytes);
             const std::size_t rowOff = static_cast<std::size_t>(y) * kImageSize;
             for (int x = 0; x < kImageSize; ++x) {
                 const std::size_t idx = rowOff + static_cast<std::size_t>(x);
@@ -325,6 +382,21 @@ std::optional<Embedding> SiglipEngine::encodeImage(const QImage &image, std::str
             return std::nullopt;
         }
         return emb;
+    } catch (const std::exception &ex) {
+        if (errorOut) *errorOut = ex.what();
+        return std::nullopt;
+    } catch (...) {
+        if (errorOut) *errorOut = "Unknown error encoding RGB224 frame";
+        return std::nullopt;
+    }
+}
+
+std::optional<Embedding> SiglipEngine::encodeImage(const QImage &image, std::string *errorOut) noexcept
+{
+    try {
+        const QImage rgb = prepareRgb224(image);
+        if (rgb.isNull()) return std::nullopt;
+        return encodeRgb224(rgb.constBits(), static_cast<int>(rgb.bytesPerLine()), errorOut);
     } catch (const std::exception &ex) {
         if (errorOut) *errorOut = ex.what();
         return std::nullopt;

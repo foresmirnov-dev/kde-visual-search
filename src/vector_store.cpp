@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <sys/stat.h>
 
 namespace fs = std::filesystem;
@@ -23,8 +24,8 @@ namespace KdeVisualSearch
 
 namespace
 {
-constexpr std::size_t kLegacyFloatBytes = kEmbeddingDim * sizeof(float);       // 3072
-constexpr std::size_t kQuantizedBytes = sizeof(float) + kEmbeddingDim;         // 772
+constexpr std::size_t kLegacyFloatBytes = kEmbeddingDim * sizeof(float); // 3072
+constexpr std::size_t kQuantizedBytes = sizeof(float) + kEmbeddingDim;   // 772
 
 std::vector<uint8_t> serializeQuantized(const QuantizedEmbedding &q)
 {
@@ -67,6 +68,12 @@ void tryExecIgnoreError(sqlite3 *db, const char *sql)
 {
     sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
 }
+
+std::size_t kindSlot(PhotoKind k)
+{
+    const int iv = static_cast<int>(k);
+    return (iv >= 0 && iv < 8) ? static_cast<std::size_t>(iv) : 0;
+}
 } // namespace
 
 VectorStore::VectorStore() = default;
@@ -85,6 +92,10 @@ fs::path VectorStore::defaultDbPath()
 bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_upsertPhotoStmt) {
+        sqlite3_finalize(m_upsertPhotoStmt);
+        m_upsertPhotoStmt = nullptr;
+    }
     if (m_db) {
         sqlite3_close(m_db);
         m_db = nullptr;
@@ -122,6 +133,24 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
             kind INTEGER NOT NULL DEFAULT 0,
             status INTEGER NOT NULL DEFAULT 1
         );
+        CREATE TABLE IF NOT EXISTS videos (
+            path TEXT PRIMARY KEY,
+            mtime INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            duration_sec INTEGER NOT NULL DEFAULT 0,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            model TEXT NOT NULL,
+            hash TEXT NOT NULL DEFAULT '',
+            status INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS video_frames (
+            path TEXT NOT NULL,
+            timestamp_sec INTEGER NOT NULL,
+            embedding BLOB NOT NULL,
+            PRIMARY KEY (path, timestamp_sec)
+        );
+        CREATE INDEX IF NOT EXISTS idx_video_frames_path ON video_frames(path);
     )SQL";
 
     char *errMsg = nullptr;
@@ -133,11 +162,26 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
         return false;
     }
 
-    // Seamless schema migration from v1 databases (adds columns if missing).
     tryExecIgnoreError(m_db, "ALTER TABLE photos ADD COLUMN hash TEXT NOT NULL DEFAULT '';");
     tryExecIgnoreError(m_db, "ALTER TABLE photos ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;");
     tryExecIgnoreError(m_db, "ALTER TABLE photos ADD COLUMN status INTEGER NOT NULL DEFAULT 1;");
     tryExecIgnoreError(m_db, "CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(hash);");
+
+    const char *upsertSql = R"SQL(
+        INSERT INTO photos(path, mtime, size, width, height, model, embedding, hash, kind, status)
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+        ON CONFLICT(path) DO UPDATE SET
+            mtime=excluded.mtime,
+            size=excluded.size,
+            width=excluded.width,
+            height=excluded.height,
+            model=excluded.model,
+            embedding=excluded.embedding,
+            hash=excluded.hash,
+            kind=excluded.kind,
+            status=1
+    )SQL";
+    sqlite3_prepare_v2(m_db, upsertSql, -1, &m_upsertPhotoStmt, nullptr);
 
     return loadCacheLocked();
 }
@@ -145,26 +189,70 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
 void VectorStore::close()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_upsertPhotoStmt) {
+        sqlite3_finalize(m_upsertPhotoStmt);
+        m_upsertPhotoStmt = nullptr;
+    }
     if (m_db) {
         sqlite3_close(m_db);
         m_db = nullptr;
     }
     m_meta.clear();
+    m_kinds.clear();
     m_vectors.clear();
     m_pathToIdx.clear();
     m_skipped.clear();
     m_hashToIdx.clear();
+    m_kindCounts.fill(0);
+    m_legacyFloatIndices.clear();
+    m_videos.clear();
+    m_videoFrames.clear();
+    m_videoPathToIdx.clear();
+    m_skippedVideos.clear();
+}
+
+void VectorStore::rebuildKindCountsLocked()
+{
+    m_kindCounts.fill(0);
+    for (uint8_t k : m_kinds) {
+        if (k < m_kindCounts.size()) {
+            ++m_kindCounts[k];
+        }
+    }
+    m_kindCounts[kindSlot(PhotoKind::Video)] = m_videos.size();
 }
 
 bool VectorStore::loadCacheLocked()
 {
     m_meta.clear();
+    m_kinds.clear();
     m_vectors.clear();
     m_pathToIdx.clear();
     m_skipped.clear();
     m_hashToIdx.clear();
-    m_hadLegacyFloatRows = false;
+    m_kindCounts.fill(0);
+    m_legacyFloatIndices.clear();
+    m_videos.clear();
+    m_videoFrames.clear();
+    m_videoPathToIdx.clear();
+    m_skippedVideos.clear();
     if (!m_db) return false;
+
+    // Pre-reserve exact capacity from COUNT(*) to prevent 2x reallocation spikes at 50k-200k photos!
+    {
+        sqlite3_stmt *cntStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM photos WHERE model = 'siglip2-base-patch16-224' AND status = 1", -1, &cntStmt, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(cntStmt) == SQLITE_ROW) {
+                const auto total = static_cast<std::size_t>(std::max<int64_t>(0, sqlite3_column_int64(cntStmt, 0)));
+                m_meta.reserve(total);
+                m_kinds.reserve(total);
+                m_vectors.reserve(total);
+                m_pathToIdx.reserve(total);
+                m_hashToIdx.reserve(total);
+            }
+            sqlite3_finalize(cntStmt);
+        }
+    }
 
     const char *sql =
         "SELECT path, mtime, size, width, height, embedding, hash, kind, status "
@@ -193,7 +281,6 @@ bool VectorStore::loadCacheLocked()
         if (!deserializeEmbedding(blob, static_cast<std::size_t>(std::max(0, blobBytes)), qemb, wasLegacy)) {
             continue;
         }
-        if (wasLegacy) m_hadLegacyFloatRows = true;
 
         PhotoMeta meta;
         meta.path = QString::fromUtf8(pathTxt);
@@ -207,15 +294,88 @@ bool VectorStore::loadCacheLocked()
         meta.kind = static_cast<PhotoKind>(sqlite3_column_int(stmt, 7));
 
         const std::size_t idx = m_meta.size();
+        if (wasLegacy) m_legacyFloatIndices.push_back(idx);
         m_pathToIdx[pathTxt] = idx;
         if (!meta.hash.isEmpty()) {
             m_hashToIdx[hashSizeKey(meta.hash, meta.size)] = idx;
         }
+        m_kinds.push_back(static_cast<uint8_t>(kindSlot(meta.kind)));
         m_meta.push_back(std::move(meta));
         m_vectors.push_back(qemb);
     }
-
     sqlite3_finalize(stmt);
+
+    // Load videos + compact keyframe array (zero path duplication in RAM).
+    {
+        sqlite3_stmt *vStmt = nullptr;
+        const char *vSql =
+            "SELECT path, mtime, size, duration_sec, width, height, hash, status "
+            "FROM videos WHERE model = 'siglip2-base-patch16-224'";
+        if (sqlite3_prepare_v2(m_db, vSql, -1, &vStmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(vStmt) == SQLITE_ROW) {
+                const auto *pathTxt = reinterpret_cast<const char *>(sqlite3_column_text(vStmt, 0));
+                if (!pathTxt) continue;
+                const int64_t mtime = sqlite3_column_int64(vStmt, 1);
+                const int64_t size = sqlite3_column_int64(vStmt, 2);
+                const int status = sqlite3_column_int(vStmt, 7);
+                if (status == 0) {
+                    m_skippedVideos[pathTxt] = {mtime, size};
+                    continue;
+                }
+                PhotoMeta vm;
+                vm.path = QString::fromUtf8(pathTxt);
+                vm.mtime = mtime;
+                vm.size = size;
+                vm.durationSec = sqlite3_column_int(vStmt, 3);
+                vm.width = sqlite3_column_int(vStmt, 4);
+                vm.height = sqlite3_column_int(vStmt, 5);
+                vm.kind = PhotoKind::Video;
+                if (const auto *hTxt = reinterpret_cast<const char *>(sqlite3_column_text(vStmt, 6))) {
+                    vm.hash = QString::fromUtf8(hTxt);
+                }
+                const std::size_t vIdx = m_videos.size();
+                m_videoPathToIdx[pathTxt] = vIdx;
+                m_videos.push_back(std::move(vm));
+            }
+            sqlite3_finalize(vStmt);
+        }
+
+        if (!m_videos.empty()) {
+            sqlite3_stmt *fcStmt = nullptr;
+            if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM video_frames", -1, &fcStmt, nullptr) == SQLITE_OK) {
+                if (sqlite3_step(fcStmt) == SQLITE_ROW) {
+                    m_videoFrames.reserve(static_cast<std::size_t>(std::max<int64_t>(0, sqlite3_column_int64(fcStmt, 0))));
+                }
+                sqlite3_finalize(fcStmt);
+            }
+
+            sqlite3_stmt *fStmt = nullptr;
+            const char *fSql = "SELECT path, timestamp_sec, embedding FROM video_frames";
+            if (sqlite3_prepare_v2(m_db, fSql, -1, &fStmt, nullptr) == SQLITE_OK) {
+                while (sqlite3_step(fStmt) == SQLITE_ROW) {
+                    const auto *pathTxt = reinterpret_cast<const char *>(sqlite3_column_text(fStmt, 0));
+                    if (!pathTxt) continue;
+                    auto vit = m_videoPathToIdx.find(pathTxt);
+                    if (vit == m_videoPathToIdx.end()) continue;
+                    const int blobBytes = sqlite3_column_bytes(fStmt, 2);
+                    const void *blob = sqlite3_column_blob(fStmt, 2);
+                    QuantizedEmbedding qemb;
+                    bool wasLegacy = false;
+                    if (!deserializeEmbedding(blob, static_cast<std::size_t>(std::max(0, blobBytes)), qemb, wasLegacy)) {
+                        continue;
+                    }
+                    VideoFrameEntry fe;
+                    fe.videoIdx = static_cast<uint32_t>(vit->second);
+                    fe.timestampSec = static_cast<uint32_t>(std::max(0, sqlite3_column_int(fStmt, 1)));
+                    fe.qemb = qemb;
+                    m_videoFrames.push_back(fe);
+                }
+                sqlite3_finalize(fStmt);
+            }
+        }
+    }
+
+    rebuildKindCountsLocked();
     return true;
 }
 
@@ -228,6 +388,20 @@ bool VectorStore::isUpToDate(const QString &path, int64_t mtime, int64_t size) c
         return m.mtime == mtime && m.size == size;
     }
     if (auto it = m_skipped.find(key); it != m_skipped.end()) {
+        return it->second.first == mtime && it->second.second == size;
+    }
+    return false;
+}
+
+bool VectorStore::isVideoUpToDate(const QString &path, int64_t mtime, int64_t size) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string key = path.toUtf8().toStdString();
+    if (auto it = m_videoPathToIdx.find(key); it != m_videoPathToIdx.end()) {
+        const PhotoMeta &m = m_videos[it->second];
+        return m.mtime == mtime && m.size == size;
+    }
+    if (auto it = m_skippedVideos.find(key); it != m_skippedVideos.end()) {
         return it->second.first == mtime && it->second.second == size;
     }
     return false;
@@ -251,27 +425,7 @@ bool VectorStore::upsertFloat(const PhotoMeta &meta, const Embedding &emb, const
 bool VectorStore::upsert(const PhotoMeta &meta, const QuantizedEmbedding &qemb, const std::string &modelName)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_db) return false;
-
-    const char *sql = R"SQL(
-        INSERT INTO photos(path, mtime, size, width, height, model, embedding, hash, kind, status)
-        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
-        ON CONFLICT(path) DO UPDATE SET
-            mtime=excluded.mtime,
-            size=excluded.size,
-            width=excluded.width,
-            height=excluded.height,
-            model=excluded.model,
-            embedding=excluded.embedding,
-            hash=excluded.hash,
-            kind=excluded.kind,
-            status=1
-    )SQL";
-
-    sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-        return false;
-    }
+    if (!m_db || !m_upsertPhotoStmt) return false;
 
     PhotoMeta normMeta = meta;
     normMeta.path = QDir::cleanPath(meta.path);
@@ -279,23 +433,26 @@ bool VectorStore::upsert(const PhotoMeta &meta, const QuantizedEmbedding &qemb, 
     const QByteArray utf8Hash = normMeta.hash.toUtf8();
     const auto blob = serializeQuantized(qemb);
 
-    sqlite3_bind_text(stmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, normMeta.mtime);
-    sqlite3_bind_int64(stmt, 3, normMeta.size);
-    sqlite3_bind_int(stmt, 4, normMeta.width);
-    sqlite3_bind_int(stmt, 5, normMeta.height);
-    sqlite3_bind_text(stmt, 6, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_blob(stmt, 7, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 8, utf8Hash.constData(), utf8Hash.size(), SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, 9, static_cast<int>(normMeta.kind));
+    sqlite3_reset(m_upsertPhotoStmt);
+    sqlite3_clear_bindings(m_upsertPhotoStmt);
+    sqlite3_bind_text(m_upsertPhotoStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(m_upsertPhotoStmt, 2, normMeta.mtime);
+    sqlite3_bind_int64(m_upsertPhotoStmt, 3, normMeta.size);
+    sqlite3_bind_int(m_upsertPhotoStmt, 4, normMeta.width);
+    sqlite3_bind_int(m_upsertPhotoStmt, 5, normMeta.height);
+    sqlite3_bind_text(m_upsertPhotoStmt, 6, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_blob(m_upsertPhotoStmt, 7, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(m_upsertPhotoStmt, 8, utf8Hash.constData(), utf8Hash.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_int(m_upsertPhotoStmt, 9, static_cast<int>(normMeta.kind));
 
-    const bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
-    sqlite3_finalize(stmt);
+    const bool ok = (sqlite3_step(m_upsertPhotoStmt) == SQLITE_DONE);
+    sqlite3_reset(m_upsertPhotoStmt);
     if (!ok) return false;
 
     const std::string key(utf8Path.constData(), static_cast<std::size_t>(utf8Path.size()));
     m_skipped.erase(key);
 
+    const uint8_t newSlot = static_cast<uint8_t>(kindSlot(normMeta.kind));
     auto it = m_pathToIdx.find(key);
     std::size_t idx = 0;
     if (it != m_pathToIdx.end()) {
@@ -306,13 +463,21 @@ bool VectorStore::upsert(const PhotoMeta &meta, const QuantizedEmbedding &qemb, 
                 m_hashToIdx.erase(hit);
             }
         }
+        const uint8_t oldSlot = m_kinds[idx];
+        if (oldSlot != newSlot) {
+            if (m_kindCounts[oldSlot] > 0) --m_kindCounts[oldSlot];
+            ++m_kindCounts[newSlot];
+            m_kinds[idx] = newSlot;
+        }
         m_meta[idx] = normMeta;
         m_vectors[idx] = qemb;
     } else {
         idx = m_meta.size();
         m_pathToIdx[key] = idx;
         m_meta.push_back(normMeta);
+        m_kinds.push_back(newSlot);
         m_vectors.push_back(qemb);
+        ++m_kindCounts[newSlot];
     }
     if (!normMeta.hash.isEmpty()) {
         m_hashToIdx[hashSizeKey(normMeta.hash, normMeta.size)] = idx;
@@ -351,7 +516,6 @@ bool VectorStore::markSkipped(const QString &path, int64_t mtime, int64_t size, 
         const std::string key(utf8Path.constData(), static_cast<std::size_t>(utf8Path.size()));
         m_skipped[key] = {mtime, size};
 
-        // Keep in-memory vectors/meta/hash cache strictly consistent if this path was previously indexed.
         if (auto it = m_pathToIdx.find(key); it != m_pathToIdx.end()) {
             const std::size_t idx = it->second;
             const std::string oldHk = hashSizeKey(m_meta[idx].hash, m_meta[idx].size);
@@ -360,11 +524,14 @@ bool VectorStore::markSkipped(const QString &path, int64_t mtime, int64_t size, 
                     m_hashToIdx.erase(hit);
                 }
             }
+            const uint8_t oldSlot = m_kinds[idx];
+            if (m_kindCounts[oldSlot] > 0) --m_kindCounts[oldSlot];
             const std::size_t last = m_meta.size() - 1;
             if (idx != last) {
                 const std::string movedKey = m_meta[last].path.toUtf8().toStdString();
                 const std::string movedHk = hashSizeKey(m_meta[last].hash, m_meta[last].size);
                 m_meta[idx] = std::move(m_meta[last]);
+                m_kinds[idx] = m_kinds[last];
                 m_vectors[idx] = m_vectors[last];
                 m_pathToIdx[movedKey] = idx;
                 if (!movedHk.empty()) {
@@ -372,8 +539,158 @@ bool VectorStore::markSkipped(const QString &path, int64_t mtime, int64_t size, 
                 }
             }
             m_meta.pop_back();
+            m_kinds.pop_back();
             m_vectors.pop_back();
             m_pathToIdx.erase(it);
+        }
+    }
+    return ok;
+}
+
+bool VectorStore::upsertVideo(const PhotoMeta &meta, const std::vector<VideoKeyframe> &frames, const std::string &modelName)
+{
+    if (frames.empty()) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return false;
+
+    PhotoMeta normMeta = meta;
+    normMeta.path = QDir::cleanPath(meta.path);
+    normMeta.kind = PhotoKind::Video;
+    const QByteArray utf8Path = normMeta.path.toUtf8();
+    const QByteArray utf8Hash = normMeta.hash.toUtf8();
+
+    if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    bool ok = true;
+    sqlite3_stmt *vStmt = nullptr;
+    const char *vSql = R"SQL(
+        INSERT INTO videos(path, mtime, size, duration_sec, width, height, model, hash, status)
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)
+        ON CONFLICT(path) DO UPDATE SET
+            mtime=excluded.mtime,
+            size=excluded.size,
+            duration_sec=excluded.duration_sec,
+            width=excluded.width,
+            height=excluded.height,
+            model=excluded.model,
+            hash=excluded.hash,
+            status=1
+    )SQL";
+    if (sqlite3_prepare_v2(m_db, vSql, -1, &vStmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(vStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(vStmt, 2, normMeta.mtime);
+        sqlite3_bind_int64(vStmt, 3, normMeta.size);
+        sqlite3_bind_int(vStmt, 4, normMeta.durationSec);
+        sqlite3_bind_int(vStmt, 5, normMeta.width);
+        sqlite3_bind_int(vStmt, 6, normMeta.height);
+        sqlite3_bind_text(vStmt, 7, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
+        sqlite3_bind_text(vStmt, 8, utf8Hash.constData(), utf8Hash.size(), SQLITE_TRANSIENT);
+        ok = (sqlite3_step(vStmt) == SQLITE_DONE);
+        sqlite3_finalize(vStmt);
+    } else {
+        ok = false;
+    }
+
+    if (ok) {
+        sqlite3_stmt *delStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM video_frames WHERE path = ?1", -1, &delStmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(delStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+            ok = (sqlite3_step(delStmt) == SQLITE_DONE);
+            sqlite3_finalize(delStmt);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        sqlite3_stmt *insStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db,
+                               "INSERT OR REPLACE INTO video_frames(path, timestamp_sec, embedding) VALUES(?1, ?2, ?3)",
+                               -1,
+                               &insStmt,
+                               nullptr)
+            == SQLITE_OK) {
+            for (const VideoKeyframe &kf : frames) {
+                const auto blob = serializeQuantized(kf.qemb);
+                sqlite3_reset(insStmt);
+                sqlite3_bind_text(insStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+                sqlite3_bind_int(insStmt, 2, std::max(0, kf.timestampSec));
+                sqlite3_bind_blob(insStmt, 3, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+                if (sqlite3_step(insStmt) != SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_finalize(insStmt);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (!ok || sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return false;
+    }
+
+    const std::string key(utf8Path.constData(), static_cast<std::size_t>(utf8Path.size()));
+    m_skippedVideos.erase(key);
+
+    uint32_t vIdx = 0;
+    if (auto it = m_videoPathToIdx.find(key); it != m_videoPathToIdx.end()) {
+        vIdx = static_cast<uint32_t>(it->second);
+        m_videos[vIdx] = normMeta;
+        // Remove old frames for this videoIdx
+        m_videoFrames.erase(std::remove_if(m_videoFrames.begin(), m_videoFrames.end(),
+                                           [vIdx](const VideoFrameEntry &fe) { return fe.videoIdx == vIdx; }),
+                            m_videoFrames.end());
+    } else {
+        vIdx = static_cast<uint32_t>(m_videos.size());
+        m_videoPathToIdx[key] = vIdx;
+        m_videos.push_back(normMeta);
+        m_kindCounts[kindSlot(PhotoKind::Video)] = m_videos.size();
+    }
+
+    for (const VideoKeyframe &kf : frames) {
+        m_videoFrames.push_back(VideoFrameEntry{vIdx, static_cast<uint32_t>(std::max(0, kf.timestampSec)), kf.qemb});
+    }
+    return true;
+}
+
+bool VectorStore::markVideoSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return false;
+    const QByteArray utf8Path = QDir::cleanPath(path).toUtf8();
+    const char *sql = R"SQL(
+        INSERT INTO videos(path, mtime, size, duration_sec, width, height, model, hash, status)
+        VALUES(?1, ?2, ?3, 0, 0, 0, ?4, '', 0)
+        ON CONFLICT(path) DO UPDATE SET
+            mtime=excluded.mtime,
+            size=excluded.size,
+            status=0
+    )SQL";
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, mtime);
+    sqlite3_bind_int64(stmt, 3, size);
+    sqlite3_bind_text(stmt, 4, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
+    const bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    if (ok) {
+        sqlite3_stmt *delStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM video_frames WHERE path = ?1", -1, &delStmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(delStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+            sqlite3_step(delStmt);
+            sqlite3_finalize(delStmt);
+        }
+        const std::string key(utf8Path.constData(), static_cast<std::size_t>(utf8Path.size()));
+        m_skippedVideos[key] = {mtime, size};
+        if (m_videoPathToIdx.count(key) > 0) {
+            loadCacheLocked();
         }
     }
     return ok;
@@ -382,7 +699,7 @@ bool VectorStore::markSkipped(const QString &path, int64_t mtime, int64_t size, 
 std::size_t VectorStore::compactLegacyFloatRows()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_db || !m_hadLegacyFloatRows) return 0;
+    if (!m_db || m_legacyFloatIndices.empty()) return 0;
 
     if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) {
         return 0;
@@ -401,9 +718,10 @@ std::size_t VectorStore::compactLegacyFloatRows()
 
     std::size_t updated = 0;
     bool allOk = true;
-    for (std::size_t i = 0; i < m_meta.size(); ++i) {
-        const auto blob = serializeQuantized(m_vectors[i]);
-        const QByteArray utf8Path = m_meta[i].path.toUtf8();
+    for (std::size_t idx : m_legacyFloatIndices) {
+        if (idx >= m_meta.size()) continue;
+        const auto blob = serializeQuantized(m_vectors[idx]);
+        const QByteArray utf8Path = m_meta[idx].path.toUtf8();
         sqlite3_reset(stmt);
         sqlite3_bind_blob(stmt, 1, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, 2, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
@@ -420,8 +738,8 @@ std::size_t VectorStore::compactLegacyFloatRows()
         return 0;
     }
 
-    m_hadLegacyFloatRows = false;
-    // Reclaim freed 75% space on disk (as in digiKam DbCleaner) and truncate the WAL file.
+    m_legacyFloatIndices.clear();
+    m_legacyFloatIndices.shrink_to_fit();
     sqlite3_exec(m_db, "VACUUM;", nullptr, nullptr, nullptr);
     sqlite3_exec(m_db, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
     return updated;
@@ -476,6 +794,7 @@ std::size_t VectorStore::backfillUnknownKinds(const std::function<PhotoKind(cons
             break;
         }
         m_meta[it->second].kind = k;
+        m_kinds[it->second] = static_cast<uint8_t>(kindSlot(k));
         ++updated;
     }
     sqlite3_finalize(stmt);
@@ -484,6 +803,7 @@ std::size_t VectorStore::backfillUnknownKinds(const std::function<PhotoKind(cons
         loadCacheLocked();
         return 0;
     }
+    rebuildKindCountsLocked();
     return updated;
 }
 
@@ -533,6 +853,7 @@ std::size_t VectorStore::refineKindsByMetadata(const std::function<std::optional
             break;
         }
         m_meta[it->second].kind = k;
+        m_kinds[it->second] = static_cast<uint8_t>(kindSlot(k));
         ++updated;
     }
     sqlite3_finalize(stmt);
@@ -541,6 +862,7 @@ std::size_t VectorStore::refineKindsByMetadata(const std::function<std::optional
         loadCacheLocked();
         return 0;
     }
+    rebuildKindCountsLocked();
     return updated;
 }
 
@@ -556,8 +878,6 @@ std::optional<QuantizedEmbedding> VectorStore::lookupEmbeddingByPath(const QStri
 
 std::size_t VectorStore::pruneMissing(const QStringList &knownRoots)
 {
-    // Protect unmounted/empty root directories AND never wipe entries belonging to external roots
-    // outside knownRoots (e.g., an external USB drive indexed via `kde-visual-search index /mnt/usb`).
     QStringList activeRoots;
     for (const QString &root : knownRoots) {
         const QFileInfo rfi(root);
@@ -568,69 +888,93 @@ std::size_t VectorStore::pruneMissing(const QStringList &knownRoots)
         activeRoots.push_back(norm);
     }
 
-    std::vector<QString> missing;
+    auto underActive = [&](const QString &p) {
+        if (knownRoots.isEmpty()) return true;
+        for (const QString &ar : activeRoots) {
+            if (p.startsWith(ar)) return true;
+        }
+        return false;
+    };
+
+    std::vector<QString> missingPhotos;
+    std::vector<QString> missingVideos;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         for (const auto &m : m_meta) {
-            if (!knownRoots.isEmpty()) {
-                bool underActiveRoot = false;
-                for (const QString &ar : activeRoots) {
-                    if (m.path.startsWith(ar)) {
-                        underActiveRoot = true;
-                        break;
-                    }
-                }
-                if (!underActiveRoot) continue;
-            }
-            if (!QFileInfo::exists(m.path)) {
-                missing.push_back(m.path);
+            if (underActive(m.path) && !QFileInfo::exists(m.path)) {
+                missingPhotos.push_back(m.path);
             }
         }
-        // Also prune deleted `status = 0` (m_skipped) entries under active roots so stale skips never accumulate.
         for (const auto &[skipKey, _] : m_skipped) {
             const QString sp = QString::fromUtf8(skipKey.data(), static_cast<qsizetype>(skipKey.size()));
-            if (!knownRoots.isEmpty()) {
-                bool underActiveRoot = false;
-                for (const QString &ar : activeRoots) {
-                    if (sp.startsWith(ar)) {
-                        underActiveRoot = true;
-                        break;
-                    }
-                }
-                if (!underActiveRoot) continue;
+            if (underActive(sp) && !QFileInfo::exists(sp)) {
+                missingPhotos.push_back(sp);
             }
-            if (!QFileInfo::exists(sp)) {
-                missing.push_back(sp);
+        }
+        for (const auto &v : m_videos) {
+            if (underActive(v.path) && !QFileInfo::exists(v.path)) {
+                missingVideos.push_back(v.path);
+            }
+        }
+        for (const auto &[skipKey, _] : m_skippedVideos) {
+            const QString sp = QString::fromUtf8(skipKey.data(), static_cast<qsizetype>(skipKey.size()));
+            if (underActive(sp) && !QFileInfo::exists(sp)) {
+                missingVideos.push_back(sp);
             }
         }
     }
-    if (missing.empty()) return 0;
+    if (missingPhotos.empty() && missingVideos.empty()) return 0;
 
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_db) return 0;
-
     if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) {
         return 0;
     }
+
     bool ok = true;
-    sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM photos WHERE path = ?1", -1, &stmt, nullptr) == SQLITE_OK) {
-        for (const QString &p : missing) {
-            const QByteArray u = p.toUtf8();
-            sqlite3_reset(stmt);
-            sqlite3_bind_text(stmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
-            if (sqlite3_step(stmt) != SQLITE_DONE) {
-                ok = false;
-                break;
+    if (!missingPhotos.empty()) {
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM photos WHERE path = ?1", -1, &stmt, nullptr) == SQLITE_OK) {
+            for (const QString &p : missingPhotos) {
+                const QByteArray u = p.toUtf8();
+                sqlite3_reset(stmt);
+                sqlite3_bind_text(stmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+                if (sqlite3_step(stmt) != SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
             }
+            sqlite3_finalize(stmt);
+        } else {
+            ok = false;
         }
-        sqlite3_finalize(stmt);
-    } else {
-        ok = false;
     }
+    if (ok && !missingVideos.empty()) {
+        sqlite3_stmt *vStmt = nullptr;
+        sqlite3_stmt *fStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM videos WHERE path = ?1", -1, &vStmt, nullptr) == SQLITE_OK
+            && sqlite3_prepare_v2(m_db, "DELETE FROM video_frames WHERE path = ?1", -1, &fStmt, nullptr) == SQLITE_OK) {
+            for (const QString &p : missingVideos) {
+                const QByteArray u = p.toUtf8();
+                sqlite3_reset(vStmt);
+                sqlite3_bind_text(vStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+                sqlite3_reset(fStmt);
+                sqlite3_bind_text(fStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+                if (sqlite3_step(vStmt) != SQLITE_DONE || sqlite3_step(fStmt) != SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            ok = false;
+        }
+        if (vStmt) sqlite3_finalize(vStmt);
+        if (fStmt) sqlite3_finalize(fStmt);
+    }
+
     if (ok && sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
         loadCacheLocked();
-        return missing.size();
+        return missingPhotos.size() + missingVideos.size();
     }
     sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
     return 0;
@@ -699,18 +1043,82 @@ std::size_t VectorStore::pruneExcluded(const std::unordered_set<std::string> &al
     return 0;
 }
 
+std::size_t VectorStore::pruneExcludedVideos(const std::unordered_set<std::string> &allowedVideoPaths,
+                                             const QStringList &scannedRoots)
+{
+    if (scannedRoots.isEmpty()) return 0;
+    QStringList activeRoots;
+    for (const QString &root : scannedRoots) {
+        const QFileInfo rfi(root);
+        if (!rfi.exists() || !rfi.isDir()) continue;
+        if (QDir(root).isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot)) continue;
+        QString norm = QDir::cleanPath(root);
+        if (!norm.endsWith(QLatin1Char('/'))) norm.append(QLatin1Char('/'));
+        activeRoots.push_back(norm);
+    }
+    if (activeRoots.isEmpty()) return 0;
+
+    std::vector<QString> toRemove;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto &v : m_videos) {
+            bool underActive = false;
+            for (const QString &ar : activeRoots) {
+                if (v.path.startsWith(ar)) {
+                    underActive = true;
+                    break;
+                }
+            }
+            if (!underActive) continue;
+            if (allowedVideoPaths.find(v.path.toUtf8().toStdString()) == allowedVideoPaths.end()) {
+                toRemove.push_back(v.path);
+            }
+        }
+    }
+    if (toRemove.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return 0;
+    if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) return 0;
+    bool ok = true;
+    sqlite3_stmt *vStmt = nullptr;
+    sqlite3_stmt *fStmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM videos WHERE path = ?1", -1, &vStmt, nullptr) == SQLITE_OK
+        && sqlite3_prepare_v2(m_db, "DELETE FROM video_frames WHERE path = ?1", -1, &fStmt, nullptr) == SQLITE_OK) {
+        for (const QString &p : toRemove) {
+            const QByteArray u = p.toUtf8();
+            sqlite3_reset(vStmt);
+            sqlite3_bind_text(vStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+            sqlite3_reset(fStmt);
+            sqlite3_bind_text(fStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+            if (sqlite3_step(vStmt) != SQLITE_DONE || sqlite3_step(fStmt) != SQLITE_DONE) {
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        ok = false;
+    }
+    if (vStmt) sqlite3_finalize(vStmt);
+    if (fStmt) sqlite3_finalize(fStmt);
+    if (ok && sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        loadCacheLocked();
+        return toRemove.size();
+    }
+    sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return 0;
+}
+
 bool VectorStore::hasNonNoiseInDir(const QString &dirPath) const
 {
     QString prefix = QDir::cleanPath(dirPath);
     if (!prefix.endsWith(QLatin1Char('/'))) prefix.append(QLatin1Char('/'));
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto &m : m_meta) {
-        if (m.kind == PhotoKind::TextureNoise) continue;
-        if (m.path.startsWith(prefix)) {
-            const qsizetype slashAfter = m.path.indexOf(QLatin1Char('/'), prefix.size());
-            if (slashAfter < 0) {
-                return true;
-            }
+    for (std::size_t i = 0; i < m_meta.size(); ++i) {
+        if (m_kinds[i] == static_cast<uint8_t>(PhotoKind::TextureNoise)) continue;
+        if (m_meta[i].path.startsWith(prefix)) {
+            const qsizetype slashAfter = m_meta[i].path.indexOf(QLatin1Char('/'), prefix.size());
+            if (slashAfter < 0) return true;
         }
     }
     return false;
@@ -724,14 +1132,7 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
 std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQuery, const SearchOptions &opts) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    const std::size_t n = m_meta.size();
-    if (n == 0 || opts.limit <= 0) return {};
-
-    QStringList lowerTerms;
-    lowerTerms.reserve(opts.lexicalTerms.size());
-    for (const QString &t : opts.lexicalTerms) {
-        if (t.size() >= 3) lowerTerms.push_back(t.toLower());
-    }
+    if (opts.limit <= 0) return {};
 
     QString normFolder = opts.folderPrefix.trimmed();
     if (!normFolder.isEmpty()) {
@@ -740,85 +1141,142 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
     }
     const QString normExclude = opts.excludePath.isEmpty() ? QString() : QDir::cleanPath(opts.excludePath);
 
-    std::vector<std::pair<float, std::size_t>> scored;
-    scored.reserve(n);
+    QStringList lexTerms;
+    lexTerms.reserve(opts.lexicalTerms.size());
+    for (const QString &t : opts.lexicalTerms) {
+        if (t.size() >= 3) lexTerms.push_back(t);
+    }
+
+    struct ScoredCand {
+        float score;
+        std::size_t idx;
+        bool isVideo;
+        int timestampSec;
+    };
+
+    const bool searchPhotos = !opts.kindFilter.has_value() || (*opts.kindFilter != PhotoKind::Video);
+    const bool searchVideos = !opts.kindFilter.has_value() || (*opts.kindFilter == PhotoKind::Video);
+
+    std::vector<ScoredCand> scored;
     float topSemScore = -1e9f;
 
-    for (std::size_t i = 0; i < n; ++i) {
-        const PhotoMeta &m = m_meta[i];
-        if (!normExclude.isEmpty() && m.path == normExclude) {
-            continue;
+    // 1. Scan photo vectors (SoA m_kinds check avoids touching 80-byte PhotoMeta when unscoped!).
+    if (searchPhotos && !m_vectors.empty()) {
+        const std::size_t n = m_vectors.size();
+        const bool hasFolder = !normFolder.isEmpty();
+        const bool hasExclude = !normExclude.isEmpty();
+        const bool hasKind = opts.kindFilter.has_value();
+        const uint8_t targetKind = hasKind ? static_cast<uint8_t>(kindSlot(*opts.kindFilter)) : 0;
+        const uint8_t noiseKind = static_cast<uint8_t>(PhotoKind::TextureNoise);
+
+        for (std::size_t i = 0; i < n; ++i) {
+            const uint8_t k = m_kinds[i];
+            if (hasKind) {
+                if (k != targetKind) continue;
+            } else if (!opts.includeNoise && k == noiseKind) {
+                continue;
+            }
+            if (hasExclude && m_meta[i].path == normExclude) continue;
+            if (hasFolder && !m_meta[i].path.startsWith(normFolder)) continue;
+
+            const float semScore = m_vectors[i].dotWith(qQuery);
+            if (semScore > topSemScore) topSemScore = semScore;
+            if (semScore >= opts.floorScore) {
+                scored.push_back(ScoredCand{semScore, i, false, -1});
+            }
         }
-        if (!normFolder.isEmpty() && !m.path.startsWith(normFolder)) {
-            continue;
-        }
-        if (opts.kindFilter.has_value()) {
-            if (m.kind != *opts.kindFilter) continue;
-        } else if (!opts.includeNoise && m.kind == PhotoKind::TextureNoise) {
-            continue;
+    }
+
+    // 2. Scan video keyframes (max-pool best frame + timestamp per video!).
+    if (searchVideos && !m_videoFrames.empty()) {
+        const std::size_t nv = m_videos.size();
+        std::vector<float> bestScore(nv, -1e9f);
+        std::vector<int> bestTs(nv, 0);
+        std::vector<uint8_t> allowed(nv, 1);
+
+        if (!normFolder.isEmpty() || !normExclude.isEmpty()) {
+            for (std::size_t v = 0; v < nv; ++v) {
+                if (!normExclude.isEmpty() && m_videos[v].path == normExclude) {
+                    allowed[v] = 0;
+                } else if (!normFolder.isEmpty() && !m_videos[v].path.startsWith(normFolder)) {
+                    allowed[v] = 0;
+                }
+            }
         }
 
-        const float semScore = m_vectors[i].dotWith(qQuery);
-        if (semScore > topSemScore) topSemScore = semScore;
-        if (semScore >= opts.floorScore) {
-            scored.emplace_back(semScore, i);
+        for (const VideoFrameEntry &fe : m_videoFrames) {
+            const uint32_t vi = fe.videoIdx;
+            if (vi >= nv || !allowed[vi]) continue;
+            const float s = fe.qemb.dotWith(qQuery);
+            if (s > bestScore[vi]) {
+                bestScore[vi] = s;
+                bestTs[vi] = static_cast<int>(fe.timestampSec);
+            }
+        }
+
+        for (std::size_t v = 0; v < nv; ++v) {
+            if (!allowed[v]) continue;
+            const float semScore = bestScore[v];
+            if (semScore > topSemScore) topSemScore = semScore;
+            if (semScore >= opts.floorScore) {
+                scored.push_back(ScoredCand{semScore, v, true, bestTs[v]});
+            }
         }
     }
 
     if (scored.empty()) return {};
 
-    // Adaptive query-dependent cutoff computed on PURE semantic score before lexical reranking
-    // so an irrelevant filename hit cannot raise adaptiveFloor and drop true visual matches.
+    // Tight adaptive cutoff: combines absolute floor + gap from top semantic hit so weak tails
+    // (e.g. non-river images under "река") are cleanly cut off while strong multi-match queries ("храм") keep all hits!
     const float adaptiveFloor = std::max(opts.floorScore, topSemScore - opts.adaptiveGap);
-    std::vector<std::pair<float, std::size_t>> filtered;
+    std::vector<ScoredCand> filtered;
     filtered.reserve(scored.size());
-    for (const auto &[semScore, idx] : scored) {
-        if (semScore < adaptiveFloor) continue;
-        float finalScore = semScore;
-        // Slight preference for real photographs over dense screenshots/cards on unfiltered queries
-        // to counter hubness when a user's collection contains thousands of course slides/screenshots.
-        if (!opts.kindFilter.has_value() && m_meta[idx].kind == PhotoKind::Photo) {
-            finalScore += 0.008f;
+    for (const ScoredCand &c : scored) {
+        if (c.score < adaptiveFloor) continue;
+        float finalScore = c.score;
+        const PhotoMeta &meta = c.isVideo ? m_videos[c.idx] : m_meta[c.idx];
+        if (!opts.kindFilter.has_value() && !c.isVideo && m_kinds[c.idx] == static_cast<uint8_t>(PhotoKind::Photo)) {
+            finalScore += 0.006f;
         }
-        if (!lowerTerms.isEmpty()) {
-            const QString lowerPath = m_meta[idx].path.toLower();
-            for (const QString &lt : lowerTerms) {
-                if (lowerPath.contains(lt)) {
+        if (!lexTerms.isEmpty()) {
+            // Zero-allocation case-insensitive substring check (replaces path.toLower()!).
+            for (const QString &lt : lexTerms) {
+                if (meta.path.contains(lt, Qt::CaseInsensitive)) {
                     finalScore += 0.015f;
                     break;
                 }
             }
         }
-        filtered.emplace_back(finalScore, idx);
+        filtered.push_back(ScoredCand{finalScore, c.idx, c.isVideo, c.timestampSec});
     }
 
-    // Sort enough candidates to allow collapsing near-duplicate copies/resized variants while still filling `opts.limit`.
     const std::size_t limitSz = static_cast<std::size_t>(std::clamp(opts.limit, 1, 500));
     const std::size_t wantSort = std::min<std::size_t>(
         filtered.size(),
         opts.collapseNearDuplicates ? std::min<std::size_t>(filtered.size(), limitSz * 8) : limitSz);
     std::partial_sort(filtered.begin(), filtered.begin() + static_cast<std::ptrdiff_t>(wantSort), filtered.end(),
-                      [](const auto &a, const auto &b) { return a.first > b.first; });
+                      [](const ScoredCand &a, const ScoredCand &b) { return a.score > b.score; });
 
     std::vector<SearchHit> hits;
-    hits.reserve(static_cast<std::size_t>(opts.limit));
-    std::vector<std::size_t> keptIndices;
-    keptIndices.reserve(static_cast<std::size_t>(opts.limit));
+    hits.reserve(limitSz);
+    std::vector<std::size_t> keptPhotoIndices;
+    keptPhotoIndices.reserve(limitSz);
 
-    for (std::size_t i = 0; i < wantSort && static_cast<int>(hits.size()) < opts.limit; ++i) {
-        const std::size_t idx = filtered[i].second;
-        if (opts.collapseNearDuplicates) {
+    for (std::size_t i = 0; i < wantSort && hits.size() < limitSz; ++i) {
+        const ScoredCand &c = filtered[i];
+        if (!c.isVideo && opts.collapseNearDuplicates) {
             bool isDup = false;
-            for (std::size_t prevIdx : keptIndices) {
-                if (m_vectors[idx].dotWith(m_vectors[prevIdx]) >= 0.985f) {
+            for (std::size_t prevIdx : keptPhotoIndices) {
+                if (m_vectors[c.idx].dotWith(m_vectors[prevIdx]) >= 0.985f) {
                     isDup = true;
                     break;
                 }
             }
             if (isDup) continue;
+            keptPhotoIndices.push_back(c.idx);
         }
-        keptIndices.push_back(idx);
-        hits.push_back(SearchHit{m_meta[idx], filtered[i].first});
+        const PhotoMeta &meta = c.isVideo ? m_videos[c.idx] : m_meta[c.idx];
+        hits.push_back(SearchHit{meta, c.score, c.timestampSec});
     }
     return hits;
 }
@@ -835,6 +1293,23 @@ std::vector<PhotoMeta> VectorStore::recentPhotos(int limit,
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (kindFilter.has_value() && *kindFilter == PhotoKind::Video) {
+        std::vector<std::size_t> indices;
+        indices.reserve(m_videos.size());
+        for (std::size_t i = 0; i < m_videos.size(); ++i) {
+            if (!normFolder.isEmpty() && !m_videos[i].path.startsWith(normFolder)) continue;
+            indices.push_back(i);
+        }
+        const std::size_t k = std::min<std::size_t>(indices.size(), static_cast<std::size_t>(std::max(0, limit)));
+        if (k == 0) return {};
+        std::partial_sort(indices.begin(), indices.begin() + static_cast<std::ptrdiff_t>(k), indices.end(),
+                          [&](std::size_t a, std::size_t b) { return m_videos[a].mtime > m_videos[b].mtime; });
+        std::vector<PhotoMeta> out;
+        out.reserve(k);
+        for (std::size_t i = 0; i < k; ++i) out.push_back(m_videos[indices[i]]);
+        return out;
+    }
+
     std::vector<std::size_t> indices;
     indices.reserve(m_meta.size());
     for (std::size_t i = 0; i < m_meta.size(); ++i) {
@@ -867,14 +1342,22 @@ std::size_t VectorStore::count() const
     return m_meta.size();
 }
 
+std::size_t VectorStore::videoCount() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_videos.size();
+}
+
+std::size_t VectorStore::videoFrameCount() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_videoFrames.size();
+}
+
 std::size_t VectorStore::countByKind(PhotoKind k) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    std::size_t c = 0;
-    for (const auto &m : m_meta) {
-        if (m.kind == k) ++c;
-    }
-    return c;
+    return m_kindCounts[kindSlot(k)];
 }
 
 ParsedVisualQuery parseVisualQuery(const QString &rawQuery)
@@ -926,13 +1409,12 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
     const int clampedLimit = std::clamp(limit, 1, 200);
     const ParsedVisualQuery pq = parseVisualQuery(rawQuery);
     if (pq.positiveText.isEmpty()) {
-        // Pure type filter (`type:photo`, `type:infographic`, `type:all`, etc.) returns recent matching items.
         if (pq.kindFilter.has_value() || pq.includeNoise) {
             const auto rec = store.recentPhotos(clampedLimit, pq.includeNoise, pq.kindFilter, folderPrefix);
             std::vector<SearchHit> hits;
             hits.reserve(rec.size());
             for (const auto &m : rec) {
-                hits.push_back(SearchHit{m, 1.0f});
+                hits.push_back(SearchHit{m, 1.0f, (m.kind == PhotoKind::Video) ? 0 : -1});
             }
             return hits;
         }
@@ -940,13 +1422,22 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
     }
 
     std::string err;
-    auto qEmb = engine.encodeText(pq.positiveText, &err);
+    // SigLIP2 was trained with descriptive photo captions; wrapping short bare nouns with "a photo of ..."
+    // in Photos mode measurably boosts real photographs over text-heavy thumbnails (e.g. "река", "дорога").
+    QString encodeQuery = pq.positiveText;
+    if (pq.kindFilter.has_value() && *pq.kindFilter == PhotoKind::Photo) {
+        const QString low = encodeQuery.toLower();
+        if (!low.startsWith(QLatin1String("a photo of ")) && !low.startsWith(QLatin1String("photo of "))
+            && !low.startsWith(QLatin1String("фото "))) {
+            encodeQuery = QStringLiteral("a photo of ") + encodeQuery;
+        }
+    }
+    auto qEmb = engine.encodeText(encodeQuery, &err);
     if (!qEmb.has_value()) {
         if (errorOut) *errorOut = err;
         return {};
     }
 
-    // Vector subtraction for negative terms (`-скриншот`, `-text`, as in rclip).
     if (!pq.negativeText.isEmpty()) {
         if (const auto negEmb = engine.encodeText(pq.negativeText, &err)) {
             double normSq = 0.0;
@@ -965,7 +1456,7 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
     SearchOptions opts;
     opts.limit = clampedLimit;
     opts.floorScore = floorScore;
-    opts.adaptiveGap = 0.045f;
+    opts.adaptiveGap = 0.024f;
     opts.kindFilter = pq.kindFilter;
     opts.includeNoise = pq.includeNoise;
     opts.lexicalTerms = pq.lexicalTerms;
