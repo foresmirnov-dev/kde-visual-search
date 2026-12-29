@@ -8,6 +8,9 @@
 #include <kde_inference/engine.h>
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusInterface>
+#include <QDBusReply>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -68,11 +71,86 @@ bool SearchService::initialize(std::string *errorOut)
     if (!m_engine.ensureTokenizerLoaded(&tokErr)) {
         qCWarning(KDE_VISUAL_SEARCH) << "Tokenizer pre-load warning:" << QString::fromStdString(tokErr);
     }
+    setupBatteryMonitor();
     return true;
+}
+
+void SearchService::setupBatteryMonitor()
+{
+    QDBusConnection sysBus = QDBusConnection::systemBus();
+    if (!sysBus.isConnected()) {
+        return;
+    }
+    QDBusInterface upower(QStringLiteral("org.freedesktop.UPower"),
+                          QStringLiteral("/org/freedesktop/UPower"),
+                          QStringLiteral("org.freedesktop.DBus.Properties"),
+                          sysBus);
+    if (upower.isValid()) {
+        QDBusReply<QVariant> rep = upower.call(QStringLiteral("Get"),
+                                               QStringLiteral("org.freedesktop.UPower"),
+                                               QStringLiteral("OnBattery"));
+        if (rep.isValid() && rep.value().toBool()) {
+            m_onBattery.store(true);
+            qCInfo(KDE_VISUAL_SEARCH) << "Running on battery: background visual indexing paused until AC power or Resume()";
+        }
+    }
+    sysBus.connect(QStringLiteral("org.freedesktop.UPower"),
+                   QStringLiteral("/org/freedesktop/UPower"),
+                   QStringLiteral("org.freedesktop.DBus.Properties"),
+                   QStringLiteral("PropertiesChanged"),
+                   this,
+                   SLOT(onUPowerPropertiesChanged(QString, QVariantMap, QStringList)));
+}
+
+void SearchService::onUPowerPropertiesChanged(const QString &interfaceName,
+                                              const QVariantMap &changedProperties,
+                                              const QStringList & /*invalidatedProperties*/)
+{
+    if (interfaceName != QLatin1String("org.freedesktop.UPower")) {
+        return;
+    }
+    if (!changedProperties.contains(QStringLiteral("OnBattery"))) {
+        return;
+    }
+    const bool onBatt = changedProperties.value(QStringLiteral("OnBattery")).toBool();
+    m_onBattery.store(onBatt);
+    if (!onBatt) {
+        m_batteryOverride.store(false);
+        if (!m_userPaused.load()) {
+            startBackgroundIndexing();
+        }
+    }
+}
+
+bool SearchService::isPaused() const
+{
+    if (m_userPaused.load()) return true;
+    if (m_onBattery.load() && !m_batteryOverride.load()) return true;
+    return false;
+}
+
+void SearchService::Pause()
+{
+    m_userPaused.store(true);
+    m_stop.store(true);
+    qCInfo(KDE_VISUAL_SEARCH) << "Background visual indexing paused by user";
+}
+
+void SearchService::Resume()
+{
+    m_userPaused.store(false);
+    if (m_onBattery.load()) {
+        m_batteryOverride.store(true);
+    }
+    qCInfo(KDE_VISUAL_SEARCH) << "Background visual indexing resumed";
+    startBackgroundIndexing();
 }
 
 void SearchService::startBackgroundIndexing(const QStringList &overrideFolders)
 {
+    if (isPaused()) {
+        return;
+    }
     if (m_indexing.exchange(true)) {
         return;
     }
@@ -154,6 +232,8 @@ void SearchService::indexingLoop(ScanSettings settings)
             }
         }
 
+        m_totalCandidates.store(static_cast<int>(files.size()));
+        m_skippedDirsCount.store(static_cast<int>(advice.skippedDirs.size()));
         m_queueRemaining.store(static_cast<int>(pending.size()));
         qCInfo(KDE_VISUAL_SEARCH) << "Smart scan:" << files.size() << "candidates,"
                                   << advice.skippedDirs.size() << "dirs skipped,"
@@ -175,7 +255,7 @@ void SearchService::indexingLoop(ScanSettings settings)
 
         std::size_t done = 0;
         for (const QString &path : pending) {
-            if (m_stop.load()) break;
+            if (m_stop.load() || isPaused()) break;
 
             const QFileInfo fi(path);
             const QString parentDir = fi.absolutePath();
@@ -247,22 +327,29 @@ void SearchService::indexingLoop(ScanSettings settings)
                 }
             }
 
-            if (m_stop.load()) break;
+            if (m_stop.load() || isPaused()) break;
+            // Only acquire an NPU broker lease if vision inference actually targets the NPU
+            // (SigLIP2 defaults to GPU FP32, so acquiring an NPU lease for GPU work would waste NPU budget).
             KdeInference::AcceleratorLease lease;
-            if (!lease.acquire(QStringLiteral("kde-visual-searchd"), QStringLiteral("background"), 320)) {
-                if (m_stop.load()) break;
-                ++done;
-                m_queueRemaining.store(static_cast<int>(pending.size() - done));
-                continue;
-            }
-            if (m_stop.load()) {
-                lease.release();
-                break;
+            const bool needNpuLease = (m_engine.config().devicePreference == KdeInference::DeviceKind::Npu);
+            if (needNpuLease) {
+                if (!lease.acquire(QStringLiteral("kde-visual-searchd"), QStringLiteral("background"), 320)) {
+                    if (m_stop.load() || isPaused()) break;
+                    ++done;
+                    m_queueRemaining.store(static_cast<int>(pending.size() - done));
+                    continue;
+                }
+                if (m_stop.load() || isPaused()) {
+                    lease.release();
+                    break;
+                }
             }
 
             std::string err;
             const auto emb = m_engine.encodeImage(img, &err);
-            lease.release();
+            if (needNpuLease) {
+                lease.release();
+            }
 
             if (emb.has_value()) {
                 const PhotoKind kind = m_engine.classifyEmbedding(*emb);
@@ -304,27 +391,40 @@ void SearchService::indexingLoop(ScanSettings settings)
     QMetaObject::invokeMethod(&m_idleTimer, qOverload<>(&QTimer::start), Qt::QueuedConnection);
 }
 
-std::vector<SearchHit> SearchService::searchSync(const QString &query, int limit, float floorScore)
+std::vector<SearchHit> SearchService::searchSync(const QString &query,
+                                                 int limit,
+                                                 float floorScore,
+                                                 const QString &folderPrefix)
 {
     std::string err;
-    auto hits = runVisualSearch(m_engine, m_store, query, limit, floorScore, &err);
+    auto hits = runVisualSearch(m_engine, m_store, query, limit, floorScore, &err, folderPrefix);
     if (!err.empty()) {
         qCWarning(KDE_VISUAL_SEARCH) << "Text encode failed:" << QString::fromStdString(err);
     }
     return hits;
 }
 
-std::vector<PhotoMeta> SearchService::recentPhotos(int limit, bool includeNoise) const
+std::vector<PhotoMeta> SearchService::recentPhotos(int limit,
+                                                   bool includeNoise,
+                                                   const QString &folderPrefix) const
 {
-    return m_store.recentPhotos(std::clamp(limit, 1, 200), includeNoise);
+    return m_store.recentPhotos(std::clamp(limit, 1, 200), includeNoise, std::nullopt, folderPrefix);
 }
 
 QString SearchService::SearchJson(const QString &query, int limit, double minScore)
 {
+    return SearchInFolderJson(query, QString(), limit, minScore);
+}
+
+QString SearchService::SearchInFolderJson(const QString &query,
+                                          const QString &folderPrefix,
+                                          int limit,
+                                          double minScore)
+{
     QJsonArray arr;
     const QString trimmed = query.trimmed();
     if (trimmed.isEmpty()) {
-        const auto rec = recentPhotos(limit > 0 ? limit : 60, false);
+        const auto rec = recentPhotos(limit > 0 ? limit : 60, false, folderPrefix);
         for (const auto &m : rec) {
             QJsonObject o;
             o.insert(QStringLiteral("path"), m.path);
@@ -337,7 +437,7 @@ QString SearchService::SearchJson(const QString &query, int limit, double minSco
             arr.append(o);
         }
     } else {
-        const auto hits = searchSync(trimmed, limit > 0 ? limit : 60, static_cast<float>(minScore));
+        const auto hits = searchSync(trimmed, limit > 0 ? limit : 60, static_cast<float>(minScore), folderPrefix);
         for (const auto &h : hits) {
             QJsonObject o;
             o.insert(QStringLiteral("path"), h.meta.path);
@@ -362,10 +462,23 @@ QString SearchService::StatusJson()
     kinds.insert(QStringLiteral("document"), static_cast<qint64>(m_store.countByKind(PhotoKind::Document)));
     kinds.insert(QStringLiteral("texture"), static_cast<qint64>(m_store.countByKind(PhotoKind::TextureNoise)));
 
+    const bool paused = isPaused();
+    QString pauseReason;
+    if (m_userPaused.load()) {
+        pauseReason = QStringLiteral("user");
+    } else if (m_onBattery.load() && !m_batteryOverride.load()) {
+        pauseReason = QStringLiteral("battery");
+    }
+
     QJsonObject obj;
     obj.insert(QStringLiteral("indexedCount"), static_cast<qint64>(m_store.count()));
+    obj.insert(QStringLiteral("totalCandidates"), m_totalCandidates.load());
+    obj.insert(QStringLiteral("skippedDirsCount"), m_skippedDirsCount.load());
     obj.insert(QStringLiteral("kinds"), kinds);
     obj.insert(QStringLiteral("indexing"), m_indexing.load());
+    obj.insert(QStringLiteral("paused"), paused);
+    obj.insert(QStringLiteral("pauseReason"), pauseReason);
+    obj.insert(QStringLiteral("onBattery"), m_onBattery.load());
     obj.insert(QStringLiteral("queueRemaining"), m_queueRemaining.load());
     obj.insert(QStringLiteral("visionDevice"), QString::fromStdString(m_engine.visionDevice()));
     obj.insert(QStringLiteral("textDevice"), QString::fromStdString(m_engine.textDevice()));

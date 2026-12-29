@@ -50,6 +50,8 @@ struct SearchOptions {
     bool includeNoise = false;
     /// Optional positive terms for lightweight filename/path lexical boost (+0.015).
     QStringList lexicalTerms;
+    /// Optional normalized directory prefix (e.g. "/home/user/Pictures/") for Dolphin "Here" scope.
+    QString folderPrefix;
 };
 
 struct ParsedVisualQuery {
@@ -108,7 +110,8 @@ public:
 
     std::vector<PhotoMeta> recentPhotos(int limit = 60,
                                         bool includeNoise = false,
-                                        std::optional<PhotoKind> kindFilter = std::nullopt) const;
+                                        std::optional<PhotoKind> kindFilter = std::nullopt,
+                                        const QString &folderPrefix = {}) const;
 
     std::size_t count() const;
     std::size_t countByKind(PhotoKind k) const;
@@ -127,12 +130,13 @@ private:
 };
 
 /// Shared query execution helper (used by both SearchService daemon and CLI offline fallback).
-/// Supports inline `type:*` filters, `type:all`, pure type browsing, and `-term` vector subtraction.
+/// Supports inline `type:*` filters, `type:all`, pure type browsing, `-term` vector subtraction, and folder scoping.
 std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
                                        const VectorStore &store,
                                        const QString &rawQuery,
                                        int limit,
                                        float floorScore = 0.045f,
-                                       std::string *errorOut = nullptr);
+                                       std::string *errorOut = nullptr,
+                                       const QString &folderPrefix = {});
 
 } // namespace KdeVisualSearch

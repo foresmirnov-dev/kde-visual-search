@@ -385,11 +385,11 @@ bool SiglipEngine::copyKindAnchors(std::array<Embedding, 5> &out) noexcept
     std::lock_guard<std::mutex> lock(m_anchorMutex);
     if (!m_anchorsReady) {
         static const std::array<const char *, 5> kAnchorPrompts = {
-            "a real life camera photograph of people, buildings, nature, streets, travel or objects",
-            "an educational infographic card, diagram, chart, poster or presentation slide with blocks and icons",
-            "a computer desktop screenshot of a software window, dialog box, menu or graphical user interface",
-            "a scanned paper document, receipt, contract, certificate, form or printed text page",
-            "a flat 3d texture map, game sprite sheet, warning sticker decal, small icon or video thumbnail grid",
+            "this is a real life camera photograph of people, buildings, nature, streets, travel, church or objects",
+            "this is a colorful educational infographic card, diagram, chart, poster or presentation slide with blocks and icons",
+            "this is a computer desktop screenshot of a software window, terminal, browser, dialog box or application toolbar",
+            "this is a scanned paper document, receipt, contract, certificate, form or printed black and white text page",
+            "this is a flat seamless 3d texture map, game sprite sheet, warning sticker decal or video thumbnail contact sheet",
         };
 
         for (std::size_t i = 0; i < 5; ++i) {

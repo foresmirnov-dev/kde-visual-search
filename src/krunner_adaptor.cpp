@@ -14,6 +14,7 @@
 #include <QImageReader>
 #include <QProcess>
 #include <QUrl>
+#include <QUrlQuery>
 
 #include <algorithm>
 #include <cmath>
@@ -161,13 +162,23 @@ RemoteMatches KRunnerAdaptor::Match(const QString &query)
     }
 
     const int limit = pq.explicitTrigger ? 6 : 3;
-    const float minScore = pq.explicitTrigger ? 0.055f : 0.085f;
+    // Higher confidence threshold for unprefixed KRunner queries to avoid visual noise when launching apps.
+    const float minScore = pq.explicitTrigger ? 0.055f : 0.115f;
     const auto hits = m_service->searchSync(pq.term, limit, minScore);
     if (hits.empty()) {
         return matches;
     }
 
-    const QString dolphinUrl = QStringLiteral("aisearch:/") + QString::fromUtf8(QUrl::toPercentEncoding(pq.term));
+    const QString title = i18nc("@title", "Search Photos: “%1”", pq.term);
+    QUrl dolphinQu;
+    dolphinQu.setScheme(QStringLiteral("aisearch"));
+    dolphinQu.setPath(QStringLiteral("/"));
+    QUrlQuery dq;
+    dq.addQueryItem(QStringLiteral("q"), pq.term);
+    dq.addQueryItem(QStringLiteral("hybrid"), QStringLiteral("0"));
+    dq.addQueryItem(QStringLiteral("title"), title);
+    dolphinQu.setQuery(dq);
+    const QString dolphinUrl = dolphinQu.toString(QUrl::FullyEncoded);
     if (pq.explicitTrigger || hits.size() >= 2) {
         RemoteMatch openDolphin;
         openDolphin.id = dolphinUrl;
@@ -176,10 +187,20 @@ RemoteMatches KRunnerAdaptor::Match(const QString &query)
         openDolphin.type = pq.explicitTrigger ? 100 : 50;
         openDolphin.relevance = pq.explicitTrigger ? 0.98 : 0.65;
         openDolphin.properties.insert(QStringLiteral("category"), i18nc("@title", "Visual Photo Search"));
-        openDolphin.properties.insert(QStringLiteral("subtext"), QStringLiteral("aisearch:/") + pq.term);
+        openDolphin.properties.insert(QStringLiteral("subtext"), i18nc("@info", "Open matching images in Dolphin"));
         openDolphin.properties.insert(QStringLiteral("actions"), QStringList{});
         matches.append(openDolphin);
     }
+
+    auto localizedKind = [](PhotoKind k) -> QString {
+        switch (k) {
+        case PhotoKind::Photo: return i18nc("@label", "Photo");
+        case PhotoKind::Infographic: return i18nc("@label", "Infographic");
+        case PhotoKind::Screenshot: return i18nc("@label", "Screenshot");
+        case PhotoKind::Document: return i18nc("@label", "Document");
+        default: return i18nc("@label", "Image");
+        }
+    };
 
     const QString home = QDir::homePath();
     for (std::size_t i = 0; i < hits.size(); ++i) {
@@ -202,11 +223,10 @@ RemoteMatches KRunnerAdaptor::Match(const QString &query)
         QVariantMap props;
         props.insert(QStringLiteral("category"), i18nc("@title", "Visual Photo Search"));
         props.insert(QStringLiteral("subtext"),
-                     QStringLiteral("%1 (%2×%3, score %4)")
-                         .arg(dirDisplay)
+                     QStringLiteral("%1 · %2 (%3×%4)")
+                         .arg(dirDisplay, localizedKind(h.meta.kind))
                          .arg(h.meta.width)
-                         .arg(h.meta.height)
-                         .arg(static_cast<double>(h.score), 0, 'f', 3));
+                         .arg(h.meta.height));
         props.insert(QStringLiteral("urls"), QStringList{QUrl::fromLocalFile(h.meta.path).toString()});
         props.insert(QStringLiteral("actions"), QStringList{QStringLiteral("open-folder")});
 

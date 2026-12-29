@@ -6,6 +6,8 @@
 #include "krunner_adaptor.h"
 #include "search_service.h"
 
+#include <KLocalizedString>
+
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusError>
@@ -35,7 +37,8 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("kde-visual-searchd"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
+    KLocalizedString::setApplicationDomain(QByteArrayLiteral("kde-visual-search"));
 
     // Async-signal-safe POSIX signal forwarding into Qt event loop.
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, g_sigFd) == 0) {

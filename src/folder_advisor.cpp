@@ -32,6 +32,10 @@ bool isStandardImageExt(const QString &ext)
         QStringLiteral("bmp"),
         QStringLiteral("tif"),
         QStringLiteral("tiff"),
+        QStringLiteral("heic"),
+        QStringLiteral("heif"),
+        QStringLiteral("avif"),
+        QStringLiteral("jxl"),
     };
     return kExts.count(ext) > 0;
 }
@@ -176,8 +180,15 @@ ScanSettings loadDefaultScanSettings()
     QFile f(balooRc);
     if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
         QTextStream in(&f);
+        bool inGeneral = true;
+        QStringList customIncludes;
         while (!in.atEnd()) {
             const QString line = in.readLine().trimmed();
+            if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+                inGeneral = (line == QLatin1String("[General]"));
+                continue;
+            }
+            if (!inGeneral) continue;
             if (line.startsWith(QLatin1String("exclude folders"))) {
                 const auto eq = line.indexOf(QLatin1Char('='));
                 if (eq > 0) {
@@ -189,6 +200,24 @@ ScanSettings loadDefaultScanSettings()
                         }
                     }
                 }
+            } else if (line.startsWith(QLatin1String("folders"))) {
+                const auto eq = line.indexOf(QLatin1Char('='));
+                if (eq > 0) {
+                    const QString rhs = line.mid(eq + 1);
+                    for (const QString &part : rhs.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                        QString clean = part.trimmed();
+                        clean.replace(QStringLiteral("$HOME"), home);
+                        clean = QDir::cleanPath(clean);
+                        if (!clean.isEmpty() && clean != home && QFileInfo::exists(clean)) {
+                            customIncludes.push_back(clean);
+                        }
+                    }
+                }
+            }
+        }
+        for (const QString &ci : customIncludes) {
+            if (!s.includeFolders.contains(ci)) {
+                s.includeFolders.push_back(ci);
             }
         }
     }

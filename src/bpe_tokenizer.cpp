@@ -434,7 +434,9 @@ std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
         return result;
     }
 
-    // SigLIP2 text normalization: lowercase + trim + collapse whitespace + replace ' ' with '▁' (U+2581)
+    // SigLIP2 Gemma BPE normalization: lowercase + trim + collapse whitespace + prepend leading '▁' (U+2581)
+    // and replace spaces with '▁'. Without the leading '▁', non-ASCII words like "храм" (▁храм=200955)
+    // miss their whole-word vocab entry and fracture into meaningless sub-tokens.
     const QString lowered = text.trimmed().toLower().simplified();
     if (lowered.isEmpty()) {
         result[0] = kEosId;
@@ -443,6 +445,7 @@ std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
 
     QString normalized;
     normalized.reserve(lowered.size() + 4);
+    normalized.append(QChar(0x2581));
     for (const QChar ch : lowered) {
         normalized.append(ch == QLatin1Char(' ') ? QChar(0x2581) : ch);
     }

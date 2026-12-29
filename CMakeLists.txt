@@ -15,6 +15,7 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui DBus)
 find_package(KF6KIO REQUIRED)
 find_package(KF6I18n REQUIRED)
 find_package(KF6CoreAddons REQUIRED)
+find_package(KF6Baloo QUIET)
 find_package(KdeInference REQUIRED)
 find_package(SQLite3 REQUIRED)
 
@@ -78,6 +79,10 @@ target_link_libraries(kio_aisearch PRIVATE
     KF6::I18n
     KF6::CoreAddons
 )
+if(KF6Baloo_FOUND)
+    target_compile_definitions(kio_aisearch PRIVATE HAVE_KF6_BALOO=1)
+    target_link_libraries(kio_aisearch PRIVATE KF6::Baloo)
+endif()
 
 install(TARGETS kde-visual-searchd kde-visual-search
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"

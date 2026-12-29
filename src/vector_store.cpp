@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <sys/stat.h>
 
 namespace fs = std::filesystem;
 
@@ -91,6 +92,7 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
 
     std::error_code ec;
     fs::create_directories(dbPath.parent_path(), ec);
+    ::chmod(dbPath.parent_path().c_str(), 0700);
 
     if (sqlite3_open(dbPath.c_str(), &m_db) != SQLITE_OK) {
         if (errorOut) *errorOut = m_db ? sqlite3_errmsg(m_db) : "sqlite3_open failed";
@@ -100,6 +102,7 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
         }
         return false;
     }
+    ::chmod(dbPath.c_str(), 0600);
 
     const char *initSql = R"SQL(
         PRAGMA page_size=16384;
@@ -640,12 +643,21 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
         if (t.size() >= 3) lowerTerms.push_back(t.toLower());
     }
 
+    QString normFolder = opts.folderPrefix.trimmed();
+    if (!normFolder.isEmpty()) {
+        normFolder = QDir::cleanPath(normFolder);
+        if (!normFolder.endsWith(QLatin1Char('/'))) normFolder.append(QLatin1Char('/'));
+    }
+
     std::vector<std::pair<float, std::size_t>> scored;
     scored.reserve(n);
     float topSemScore = -1e9f;
 
     for (std::size_t i = 0; i < n; ++i) {
         const PhotoMeta &m = m_meta[i];
+        if (!normFolder.isEmpty() && !m.path.startsWith(normFolder)) {
+            continue;
+        }
         if (opts.kindFilter.has_value()) {
             if (m.kind != *opts.kindFilter) continue;
         } else if (!opts.includeNoise && m.kind == PhotoKind::TextureNoise) {
@@ -669,6 +681,11 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
     for (const auto &[semScore, idx] : scored) {
         if (semScore < adaptiveFloor) continue;
         float finalScore = semScore;
+        // Slight preference for real photographs over dense screenshots/cards on unfiltered queries
+        // to counter hubness when a user's collection contains thousands of course slides/screenshots.
+        if (!opts.kindFilter.has_value() && m_meta[idx].kind == PhotoKind::Photo) {
+            finalScore += 0.008f;
+        }
         if (!lowerTerms.isEmpty()) {
             const QString lowerPath = m_meta[idx].path.toLower();
             for (const QString &lt : lowerTerms) {
@@ -695,12 +712,22 @@ std::vector<SearchHit> VectorStore::search(const Embedding &queryEmb, const Sear
 
 std::vector<PhotoMeta> VectorStore::recentPhotos(int limit,
                                                  bool includeNoise,
-                                                 std::optional<PhotoKind> kindFilter) const
+                                                 std::optional<PhotoKind> kindFilter,
+                                                 const QString &folderPrefix) const
 {
+    QString normFolder = folderPrefix.trimmed();
+    if (!normFolder.isEmpty()) {
+        normFolder = QDir::cleanPath(normFolder);
+        if (!normFolder.endsWith(QLatin1Char('/'))) normFolder.append(QLatin1Char('/'));
+    }
+
     std::lock_guard<std::mutex> lock(m_mutex);
     std::vector<std::size_t> indices;
     indices.reserve(m_meta.size());
     for (std::size_t i = 0; i < m_meta.size(); ++i) {
+        if (!normFolder.isEmpty() && !m_meta[i].path.startsWith(normFolder)) {
+            continue;
+        }
         if (kindFilter.has_value()) {
             if (m_meta[i].kind != *kindFilter) continue;
         } else if (!includeNoise && m_meta[i].kind == PhotoKind::TextureNoise) {
@@ -780,14 +807,15 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
                                        const QString &rawQuery,
                                        int limit,
                                        float floorScore,
-                                       std::string *errorOut)
+                                       std::string *errorOut,
+                                       const QString &folderPrefix)
 {
     const int clampedLimit = std::clamp(limit, 1, 200);
     const ParsedVisualQuery pq = parseVisualQuery(rawQuery);
     if (pq.positiveText.isEmpty()) {
         // Pure type filter (`type:photo`, `type:infographic`, `type:all`, etc.) returns recent matching items.
         if (pq.kindFilter.has_value() || pq.includeNoise) {
-            const auto rec = store.recentPhotos(clampedLimit, pq.includeNoise, pq.kindFilter);
+            const auto rec = store.recentPhotos(clampedLimit, pq.includeNoise, pq.kindFilter, folderPrefix);
             std::vector<SearchHit> hits;
             hits.reserve(rec.size());
             for (const auto &m : rec) {
@@ -828,6 +856,7 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
     opts.kindFilter = pq.kindFilter;
     opts.includeNoise = pq.includeNoise;
     opts.lexicalTerms = pq.lexicalTerms;
+    opts.folderPrefix = folderPrefix;
     return store.search(*qEmb, opts);
 }
 

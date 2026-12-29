@@ -36,15 +36,30 @@ public:
     void startBackgroundIndexing(const QStringList &overrideFolders = {});
     void stopBackgroundIndexing();
 
-    std::vector<SearchHit> searchSync(const QString &query, int limit, float floorScore = 0.045f);
-    std::vector<PhotoMeta> recentPhotos(int limit, bool includeNoise = false) const;
+    std::vector<SearchHit> searchSync(const QString &query,
+                                      int limit,
+                                      float floorScore = 0.045f,
+                                      const QString &folderPrefix = {});
+    std::vector<PhotoMeta> recentPhotos(int limit,
+                                        bool includeNoise = false,
+                                        const QString &folderPrefix = {}) const;
 
 public Q_SLOTS:
     QString SearchJson(const QString &query, int limit, double minScore);
+    QString SearchInFolderJson(const QString &query, const QString &folderPrefix, int limit, double minScore);
     QString StatusJson();
+    void Pause();
+    void Resume();
     void Reindex();
 
+private Q_SLOTS:
+    void onUPowerPropertiesChanged(const QString &interfaceName,
+                                   const QVariantMap &changedProperties,
+                                   const QStringList &invalidatedProperties);
+
 private:
+    void setupBatteryMonitor();
+    bool isPaused() const;
     void indexingLoop(ScanSettings settings);
 
     SiglipEngine m_engine;
@@ -53,7 +68,12 @@ private:
 
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_indexing{false};
+    std::atomic<bool> m_userPaused{false};
+    std::atomic<bool> m_onBattery{false};
+    std::atomic<bool> m_batteryOverride{false};
     std::atomic<int> m_queueRemaining{0};
+    std::atomic<int> m_totalCandidates{0};
+    std::atomic<int> m_skippedDirsCount{0};
     std::thread m_workerThread;
 };
 
