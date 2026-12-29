@@ -24,6 +24,7 @@
 #include <QMetaObject>
 #include <QPointer>
 #include <QProcess>
+#include <QSettings>
 #include <QStandardPaths>
 
 #include <algorithm>
@@ -61,6 +62,26 @@ bool decodeWorkerEmbedding(const QJsonObject &obj, QuantizedEmbedding &out)
     out.scale = static_cast<float>(scale);
     std::memcpy(out.q.data(), raw.constData(), kEmbeddingDim);
     return true;
+}
+
+bool decodeWorkerDocEmbedding(const QJsonObject &obj, DocQuantizedEmbedding &out)
+{
+    const double scale = obj.value(QStringLiteral("scale")).toDouble(-1.0);
+    if (!std::isfinite(scale) || scale < 0.0) return false;
+    const QByteArray raw = QByteArray::fromBase64(obj.value(QStringLiteral("q")).toString().toLatin1());
+    if (raw.size() < 32 || raw.size() > 4096) return false;
+    out.scale = static_cast<float>(scale);
+    out.q.resize(static_cast<std::size_t>(raw.size()));
+    std::memcpy(out.q.data(), raw.constData(), out.q.size());
+    return true;
+}
+
+bool isDocumentSemanticIndexingEnabled()
+{
+    const QString cfgPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+        + QStringLiteral("/kde-visual-searchrc");
+    QSettings st(cfgPath, QSettings::IniFormat);
+    return st.value(QStringLiteral("Documents/SemanticIndexing"), false).toBool();
 }
 
 QJsonObject buildEstimateObject(const AdvisorReport &rep, const QStringList &includeFolders)
@@ -123,6 +144,7 @@ SearchService::SearchService(QObject *parent)
     connect(&m_idleTimer, &QTimer::timeout, this, [this]() {
         if (!m_indexing.load()) {
             m_engine.releaseAllSessions();
+            m_docEmbedder.releaseSession();
 #ifdef __GLIBC__
             ::malloc_trim(0);
 #endif
@@ -144,6 +166,7 @@ SearchService::SearchService(QObject *parent)
             stopBackgroundIndexing();
             m_dbusPool.waitForDone(5000);
             m_engine.releaseAllSessions();
+            m_docEmbedder.releaseSession();
         });
     }
     // Bound concurrent D-Bus async helper tasks (Similar/Estimate/Advisor) to prevent fork/CPU DoS.
@@ -155,6 +178,7 @@ SearchService::~SearchService()
     stopBackgroundIndexing();
     m_dbusPool.waitForDone(5000);
     m_engine.releaseAllSessions();
+    m_docEmbedder.releaseSession();
 }
 
 bool SearchService::initialize(std::string *errorOut)
@@ -375,12 +399,19 @@ void SearchService::indexingLoop(ScanSettings settings)
 
         // 1. Prune deleted files under mounted roots (protects unmounted volumes & external roots).
         m_store.pruneMissing(settings.includeFolders);
+        m_store.pruneMissingDocuments(settings.includeFolders);
+
+        // Opt-in semantic document indexing (only scans documents when explicitly enabled AND a model is installed).
+        const auto docModel = TextEmbedder::resolveInstalledModel();
+        const bool wantDocSemantic = isDocumentSemanticIndexingEnabled() && docModel.has_value();
+        settings.collectDocuments = wantDocSemantic;
 
         // 2. Smart directory advisor scan (POSIX fast pass with pre-fetched mtime & size for images + videos + audio).
         const AdvisorReport advice = scanAndAdvise(settings);
         const auto &imageFiles = advice.candidateImageFiles;
         const auto &videoFiles = advice.candidateVideos;
         const auto &audioFiles = advice.candidateAudio;
+        const auto &docFiles = advice.candidateDocuments;
 
         // Collect unique visited parent directories for event-driven KDirWatch (inotify).
         std::unordered_set<std::string> visitedDirSet;
@@ -498,6 +529,7 @@ void SearchService::indexingLoop(ScanSettings settings)
         // Index videos & audio speech strictly on AC power (never drain battery decoding media).
         std::vector<CandidateFile> pendingVideos;
         std::vector<CandidateFile> pendingAudio;
+        std::vector<CandidateFile> pendingDocs;
         if (!m_onBattery.load() && !m_powerSaver.load()) {
             pendingVideos.reserve(videoFiles.size());
             for (const auto &vf : videoFiles) {
@@ -513,9 +545,18 @@ void SearchService::indexingLoop(ScanSettings settings)
                     pendingAudio.push_back(af);
                 }
             }
+            if (wantDocSemantic && docModel.has_value()) {
+                pendingDocs.reserve(docFiles.size());
+                for (const auto &df : docFiles) {
+                    if (m_stop.load() || isPaused()) break;
+                    if (!m_store.isDocumentUpToDate(df.path, df.mtime, df.size, docModel->id)) {
+                        pendingDocs.push_back(df);
+                    }
+                }
+            }
         }
 
-        const std::size_t totalPending = pendingImages.size() + pendingVideos.size() + pendingAudio.size();
+        const std::size_t totalPending = pendingImages.size() + pendingVideos.size() + pendingAudio.size() + pendingDocs.size();
         m_totalCandidates.store(static_cast<int>(imageFiles.size() + videoFiles.size() + audioFiles.size()));
         m_skippedDirsCount.store(static_cast<int>(advice.skippedDirs.size()));
         m_queueRemaining.store(static_cast<int>(totalPending));
@@ -874,6 +915,86 @@ void SearchService::indexingLoop(ScanSettings settings)
             m_queueRemaining.store(static_cast<int>(totalPending - done));
         }
 
+        // Index opt-in semantic document chunks (`doc_chunks`) in the isolated worker.
+        if (wantDocSemantic && docModel.has_value() && !pendingDocs.empty()) {
+            for (const auto &df : pendingDocs) {
+                if (m_stop.load() || isPaused() || m_onBattery.load() || m_powerSaver.load()) break;
+
+                if (processedInCurrentWorker >= kWorkerRecycleBatch || lastWorkerRssMb > kWorkerMaxRssMb) {
+                    stopWorker();
+                }
+
+                if (ensureWorker()) {
+                    QJsonObject reqObj;
+                    reqObj.insert(QStringLiteral("path"), df.path);
+                    reqObj.insert(QStringLiteral("media"), QStringLiteral("document"));
+                    reqObj.insert(QStringLiteral("mtime"), static_cast<qint64>(df.mtime));
+                    reqObj.insert(QStringLiteral("size"), static_cast<qint64>(df.size));
+                    const QByteArray reqLine = QJsonDocument(reqObj).toJson(QJsonDocument::Compact) + '\n';
+                    workerProc->write(reqLine);
+                    workerProc->waitForBytesWritten(3000);
+
+                    QByteArray respLine;
+                    const QDateTime deadline = QDateTime::currentDateTimeUtc().addMSecs(45'000);
+                    bool gotLine = false;
+                    while (!m_stop.load() && !isPaused() && QDateTime::currentDateTimeUtc() < deadline) {
+                        if (workerProc->canReadLine()) {
+                            respLine = workerProc->readLine().trimmed();
+                            gotLine = true;
+                            break;
+                        }
+                        if (workerProc->state() != QProcess::Running) break;
+                        workerProc->waitForReadyRead(250);
+                    }
+                    if (m_stop.load() || isPaused()) break;
+
+                    if (!gotLine) {
+                        qCWarning(KDE_VISUAL_SEARCH) << "Isolated worker timed out on document" << df.path << "— skipping";
+                        m_store.markDocumentSkipped(df.path, df.mtime, df.size, docModel->id);
+                        stopWorker();
+                    } else {
+                        processedInCurrentWorker += 6;
+                        const QJsonObject obj = QJsonDocument::fromJson(respLine).object();
+                        lastWorkerRssMb = obj.value(QStringLiteral("rssMb")).toInteger(lastWorkerRssMb);
+                        if (obj.value(QStringLiteral("ok")).toBool()) {
+                            const QString usedModel = obj.value(QStringLiteral("model")).toString();
+                            const std::string modelStr = usedModel.isEmpty() ? docModel->id : usedModel.toStdString();
+                            const QJsonArray cArr = obj.value(QStringLiteral("chunks")).toArray();
+                            std::vector<DocChunkInput> chunks;
+                            chunks.reserve(static_cast<std::size_t>(cArr.size()));
+                            for (const QJsonValue &cv : cArr) {
+                                const QJsonObject co = cv.toObject();
+                                DocQuantizedEmbedding qe;
+                                if (decodeWorkerDocEmbedding(co, qe)) {
+                                    chunks.push_back(DocChunkInput{
+                                        co.value(QStringLiteral("idx")).toInt(0),
+                                        co.value(QStringLiteral("snippet")).toString(),
+                                        std::move(qe),
+                                    });
+                                }
+                            }
+                            if (!chunks.empty()) {
+                                m_store.upsertDocumentChunks(df.path, df.mtime, df.size, modelStr, chunks);
+                            } else {
+                                m_store.markDocumentSkipped(df.path, df.mtime, df.size, modelStr);
+                            }
+                        } else if (obj.value(QStringLiteral("fatalEnv")).toBool()) {
+                            qCWarning(KDE_VISUAL_SEARCH) << "Document embedding unavailable — stopping doc batch:"
+                                                         << obj.value(QStringLiteral("error")).toString();
+                            break;
+                        } else if (obj.value(QStringLiteral("skip")).toBool(true)) {
+                            m_store.markDocumentSkipped(df.path, df.mtime, df.size, docModel->id);
+                        }
+                    }
+                } else {
+                    break;
+                }
+
+                ++done;
+                m_queueRemaining.store(static_cast<int>(totalPending - done));
+            }
+        }
+
         // Always terminate the worker immediately when the batch finishes -> 0 MB vision RAM kept in idle!
         stopWorker();
         qCInfo(KDE_VISUAL_SEARCH) << "Background indexing finished. Total indexed:"
@@ -907,6 +1028,47 @@ std::vector<SearchHit> SearchService::searchSync(const QString &query,
         qCWarning(KDE_VISUAL_SEARCH) << "Text encode failed:" << QString::fromStdString(err);
     }
     return hits;
+}
+
+std::vector<DocSearchHit> SearchService::searchDocumentsSync(const QString &query,
+                                                             int limit,
+                                                             float minScore,
+                                                             const QString &folderPrefix)
+{
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty() || m_store.documentChunkCount() == 0) {
+        return {};
+    }
+    std::string err;
+    const auto qVec = m_docEmbedder.encodeQuery(trimmed, &err);
+    if (!qVec.has_value()) {
+        if (!err.empty()) {
+            qCWarning(KDE_VISUAL_SEARCH) << "Document query embed failed:" << QString::fromStdString(err);
+        }
+        return {};
+    }
+    const DocQuantizedEmbedding qEmb = DocQuantizedEmbedding::quantize(*qVec);
+    return m_store.searchDocuments(qEmb, folderPrefix, std::clamp(limit, 1, 200), minScore);
+}
+
+QString SearchService::SearchDocumentsJson(const QString &query,
+                                           const QString &folderPrefix,
+                                           int limit,
+                                           double minScore)
+{
+    QJsonArray arr;
+    const auto hits = searchDocumentsSync(query, limit > 0 ? limit : 40, static_cast<float>(minScore), folderPrefix);
+    for (const auto &h : hits) {
+        QJsonObject o;
+        o.insert(QStringLiteral("path"), h.path);
+        o.insert(QStringLiteral("score"), static_cast<double>(h.score));
+        o.insert(QStringLiteral("chunkIdx"), h.chunkIdx);
+        o.insert(QStringLiteral("snippet"), h.snippet);
+        o.insert(QStringLiteral("mtime"), static_cast<qint64>(h.mtime));
+        arr.append(o);
+    }
+    QMetaObject::invokeMethod(&m_idleTimer, qOverload<>(&QTimer::start), Qt::QueuedConnection);
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
 }
 
 std::vector<PhotoMeta> SearchService::recentPhotos(int limit,
@@ -1140,6 +1302,10 @@ QString SearchService::StatusJson()
     obj.insert(QStringLiteral("indexedVideos"), static_cast<qint64>(m_store.countByKind(PhotoKind::Video)));
     obj.insert(QStringLiteral("indexedAudio"), static_cast<qint64>(m_store.countByKind(PhotoKind::Audio)));
     obj.insert(QStringLiteral("indexedVideoFrames"), static_cast<qint64>(m_store.videoFrameCount()));
+    obj.insert(QStringLiteral("indexedDocuments"), static_cast<qint64>(m_store.documentCount()));
+    obj.insert(QStringLiteral("indexedDocChunks"), static_cast<qint64>(m_store.documentChunkCount()));
+    obj.insert(QStringLiteral("docModelAvailable"), TextEmbedder::resolveInstalledModel().has_value());
+    obj.insert(QStringLiteral("docSemanticEnabled"), isDocumentSemanticIndexingEnabled());
     obj.insert(QStringLiteral("dbSizeBytes"), dbFi.exists() ? dbFi.size() : 0);
     obj.insert(QStringLiteral("totalCandidates"), m_totalCandidates.load());
     obj.insert(QStringLiteral("skippedDirsCount"), m_skippedDirsCount.load());

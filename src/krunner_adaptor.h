@@ -11,10 +11,33 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantMap>
+
+#include <mutex>
+#include <unordered_map>
 
 namespace KdeVisualSearch
 {
+
+enum class RunnerTrigger {
+    General,
+    Photo,
+    Video,
+    Audio,
+    Document,
+};
+
+struct ParsedRunnerQuery {
+    QString term;
+    RunnerTrigger trigger = RunnerTrigger::General;
+    bool explicitTrigger = false;
+};
+
+struct LaunchCommand {
+    QString program;
+    QStringList arguments;
+};
 
 struct RemoteAction {
     QString id;
@@ -44,6 +67,18 @@ struct RemoteImage {
 using RemoteActions = QList<RemoteAction>;
 using RemoteMatches = QList<RemoteMatch>;
 
+/// Pure helpers (also exercised directly by unit tests).
+ParsedRunnerQuery parseRunnerQuery(const QString &raw);
+QString formatRunnerTimestamp(int totalSec);
+LaunchCommand resolveOpenAtTimeCommand(const QString &cleanPath,
+                                       int timestampSec,
+                                       std::optional<QString> mpvPath = std::nullopt,
+                                       std::optional<QString> vlcPath = std::nullopt);
+RemoteMatches buildRunnerMatchesFromHits(const ParsedRunnerQuery &pq,
+                                         const std::vector<SearchHit> &hits,
+                                         const std::vector<DocSearchHit> &docHits = {},
+                                         bool includeThumbnails = true);
+
 /// Implements the standard KDE Plasma org.kde.krunner1 D-Bus Runner interface on /runner.
 class KRunnerAdaptor : public QObject
 {
@@ -63,8 +98,15 @@ public Q_SLOTS:
     void Teardown();
 
 private:
+    struct MatchPayload {
+        int timestampSec = -1;
+        QString quote;
+    };
+
     SearchService *m_service = nullptr;
     QString m_activationToken;
+    std::mutex m_cacheMutex;
+    std::unordered_map<QString, MatchPayload> m_matchCache;
 };
 
 } // namespace KdeVisualSearch

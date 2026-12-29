@@ -3,6 +3,8 @@
     SPDX-License-Identifier: LGPL-2.0-or-later
 */
 
+#include "fuzzy_match.h"
+
 #include <KIO/UDSEntry>
 #include <KIO/WorkerBase>
 #include <KLocalizedString>
@@ -19,6 +21,7 @@
 #include <QDBusInterface>
 #include <QDBusReply>
 #include <QDateTime>
+#include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -34,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <future>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -341,11 +345,30 @@ public:
 
                         const QString fnameLow = fi.fileName().toLower();
                         const QString fnameLat = translitRuToLat(fnameLow);
+                        const QStringList fnameTokens = KdeVisualSearch::tokenizeForFuzzy(fi.fileName(), 2);
+                        const QStringList fnameLatTokens = KdeVisualSearch::tokenizeForFuzzy(fnameLat, 2);
                         int matchedTerms = 0;
                         for (int ti = 0; ti < terms.size(); ++ti) {
                             const QString stem = (terms[ti].size() >= 5) ? terms[ti].left(terms[ti].size() - 1) : terms[ti];
                             const QString latStem = (latTerms[ti].size() >= 5) ? latTerms[ti].left(latTerms[ti].size() - 1) : latTerms[ti];
-                            if (fnameLow.contains(stem) || (!latStem.isEmpty() && fnameLat.contains(latStem))) {
+                            bool termHit = fnameLow.contains(stem) || (!latStem.isEmpty() && fnameLat.contains(latStem));
+                            if (!termHit) {
+                                for (const QString &ft : fnameTokens) {
+                                    if (KdeVisualSearch::fuzzyTokenMatches(terms[ti], ft)) {
+                                        termHit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!termHit && !latTerms[ti].isEmpty()) {
+                                for (const QString &lft : fnameLatTokens) {
+                                    if (KdeVisualSearch::fuzzyTokenMatches(latTerms[ti], lft)) {
+                                        termHit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (termHit) {
                                 ++matchedTerms;
                             }
                         }
@@ -388,29 +411,55 @@ public:
                     }
                 }
 #endif
-                if (!usedBaloo && !folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
-                    const QStringList terms = queryCopy.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
-                    QDirIterator dit(folderCopy, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-                    int visited = 0;
-                    const QString reason = i18nc("@info:tooltip reason why file matched", "Matched file name");
-                    while (dit.hasNext() && visited < 4000 && out.size() < 50) {
-                        ++visited;
-                        const QString p = dit.next();
-                        const QFileInfo dfi = dit.fileInfo();
-                        if (wantBalooDocs && !kDocExts.contains(dfi.suffix().toLower())) {
-                            continue;
+                if ((!usedBaloo || out.size() < 3) && !queryCopy.isEmpty()) {
+                    QStringList scanRoots;
+                    if (!folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
+                        scanRoots.push_back(folderCopy);
+                    } else if (out.size() < 3) {
+                        const QString home = QDir::homePath();
+                        for (const QString &sub : {QStringLiteral("Documents"), QStringLiteral("Desktop"), QStringLiteral("Downloads")}) {
+                            const QString p = home + QLatin1Char('/') + sub;
+                            if (QFileInfo::exists(p)) scanRoots.push_back(p);
                         }
-                        const QString nameLower = dfi.fileName().toLower();
-                        bool matchAll = !terms.isEmpty();
-                        for (const QString &t : terms) {
-                            if (!nameLower.contains(t)) {
-                                matchAll = false;
-                                break;
+                    }
+
+                    std::unordered_set<QString> alreadyOut;
+                    for (const auto &eh : out) alreadyOut.insert(QDir::cleanPath(eh.path));
+
+                    struct FuzzyFileCand {
+                        QString path;
+                        int dist;
+                    };
+                    std::vector<FuzzyFileCand> fuzzyCands;
+                    int visited = 0;
+                    for (const QString &root : scanRoots) {
+                        if (visited >= 6000) break;
+                        QDirIterator dit(root, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+                        while (dit.hasNext() && visited < 6000 && fuzzyCands.size() < 80) {
+                            ++visited;
+                            const QString p = dit.next();
+                            if (p.contains(QLatin1String("/.")) || p.contains(QLatin1String("/node_modules/"))
+                                || p.contains(QLatin1String("/.venv/"))) {
+                                continue;
+                            }
+                            const QFileInfo dfi = dit.fileInfo();
+                            if (wantBalooDocs && !kDocExts.contains(dfi.suffix().toLower())) {
+                                continue;
+                            }
+                            const int dist = KdeVisualSearch::fuzzyMatchFilename(queryCopy, dfi.fileName());
+                            if (dist >= 0 && alreadyOut.insert(QDir::cleanPath(p)).second) {
+                                fuzzyCands.push_back(FuzzyFileCand{p, dist});
                             }
                         }
-                        if (matchAll) {
-                            out.push_back(ExactHit{p, reason});
-                        }
+                    }
+                    std::stable_sort(fuzzyCands.begin(), fuzzyCands.end(), [](const FuzzyFileCand &a, const FuzzyFileCand &b) {
+                        return a.dist < b.dist;
+                    });
+                    const QString exactReason = i18nc("@info:tooltip reason why file matched", "Matched file name");
+                    const QString fuzzyReason = i18nc("@info:tooltip reason why file matched with typo tolerance", "Fuzzy file name match");
+                    for (const auto &fc : fuzzyCands) {
+                        if (out.size() >= 50) break;
+                        out.push_back(ExactHit{fc.path, fc.dist == 0 ? exactReason : fuzzyReason});
                     }
                 }
                 return out;
@@ -432,6 +481,7 @@ public:
         iface.setTimeout(30'000);
 
         QJsonArray visualArray;
+        QJsonArray semanticDocArray;
         bool visualServiceOk = false;
         if (iface.isValid()) {
             visualServiceOk = true;
@@ -462,16 +512,97 @@ public:
                     visualArray = doc.array();
                 }
             }
+
+            // In Documents mode, also query semantic `doc_chunks` embeddings for RRF fusion with Baloo!
+            if (wantBalooDocs) {
+                const QDBusReply<QString> docReply = iface.call(
+                    QStringLiteral("SearchDocumentsJson"), req.query, req.folder, 50, 0.28);
+                if (docReply.isValid()) {
+                    QJsonParseError parseErr;
+                    const QJsonDocument doc = QJsonDocument::fromJson(docReply.value().toUtf8(), &parseErr);
+                    if (parseErr.error == QJsonParseError::NoError && doc.isArray()) {
+                        semanticDocArray = doc.array();
+                    }
+                }
+            }
         }
 
-        // Collect parallel exact hits FIRST so exact filename/OCR results always lead hybrid search.
+        // Collect parallel exact hits: in Documents mode with semantic doc_chunks hits, fuse via Reciprocal Rank Fusion (k=60).
         if (exactFuture.valid()) {
             const auto exactHits = exactFuture.get();
-            for (const auto &eh : exactHits) {
-                if (!seenPaths.insert(eh.path).second) continue;
-                const QFileInfo fi(eh.path);
-                if (!fi.exists()) continue;
-                entries.append(createFileEntry(fi, makeUniqueName(fi), eh.reason, nextRank++, mimeDb));
+            if (wantBalooDocs && !semanticDocArray.isEmpty()) {
+                struct RrfEntry {
+                    QString path;
+                    double score = 0.0;
+                    bool inExact = false;
+                    bool inSem = false;
+                    QString exactReason;
+                    QString snippet;
+                };
+                constexpr double kRrfK = 60.0;
+                std::unordered_map<QString, std::size_t> byPath;
+                std::vector<RrfEntry> fused;
+                fused.reserve(exactHits.size() + static_cast<std::size_t>(semanticDocArray.size()));
+
+                for (std::size_t i = 0; i < exactHits.size(); ++i) {
+                    const QString clean = QDir::cleanPath(exactHits[i].path);
+                    const double contrib = 1.0 / (kRrfK + static_cast<double>(i + 1));
+                    auto it = byPath.find(clean);
+                    if (it == byPath.end()) {
+                        byPath.emplace(clean, fused.size());
+                        fused.push_back(RrfEntry{clean, contrib, true, false, exactHits[i].reason, {}});
+                    } else {
+                        fused[it->second].score += contrib;
+                    }
+                }
+                for (int i = 0; i < semanticDocArray.size(); ++i) {
+                    const QJsonObject obj = semanticDocArray.at(i).toObject();
+                    const QString clean = QDir::cleanPath(obj.value(QStringLiteral("path")).toString());
+                    if (clean.isEmpty()) continue;
+                    const QString snip = obj.value(QStringLiteral("snippet")).toString().simplified();
+                    const double contrib = 1.0 / (kRrfK + static_cast<double>(i + 1));
+                    auto it = byPath.find(clean);
+                    if (it == byPath.end()) {
+                        byPath.emplace(clean, fused.size());
+                        fused.push_back(RrfEntry{clean, contrib, false, true, {}, snip});
+                    } else {
+                        fused[it->second].score += contrib;
+                        fused[it->second].inSem = true;
+                        if (fused[it->second].snippet.isEmpty()) fused[it->second].snippet = snip;
+                    }
+                }
+                std::stable_sort(fused.begin(), fused.end(), [](const RrfEntry &a, const RrfEntry &b) {
+                    return a.score > b.score;
+                });
+
+                for (const auto &fe : fused) {
+                    if (!seenPaths.insert(fe.path).second) continue;
+                    const QFileInfo fi(fe.path);
+                    if (!fi.exists()) continue;
+                    QString reason;
+                    if (fe.inExact && fe.inSem && !fe.snippet.isEmpty()) {
+                        reason = i18nc("@info:tooltip reason why document matched both exact and semantic",
+                                       "Exact + semantic match · “%1”",
+                                       fe.snippet);
+                    } else if (fe.inSem && !fe.snippet.isEmpty()) {
+                        reason = i18nc("@info:tooltip reason why document matched semantically",
+                                       "Matched by meaning · “%1”",
+                                       fe.snippet);
+                    } else if (fe.inSem) {
+                        reason = i18nc("@info:tooltip reason why document matched semantically",
+                                       "Matched by meaning");
+                    } else {
+                        reason = fe.exactReason;
+                    }
+                    entries.append(createFileEntry(fi, makeUniqueName(fi), reason, nextRank++, mimeDb));
+                }
+            } else {
+                for (const auto &eh : exactHits) {
+                    if (!seenPaths.insert(eh.path).second) continue;
+                    const QFileInfo fi(eh.path);
+                    if (!fi.exists()) continue;
+                    entries.append(createFileEntry(fi, makeUniqueName(fi), eh.reason, nextRank++, mimeDb));
+                }
             }
         }
 
@@ -520,6 +651,10 @@ int Q_DECL_EXPORT kdemain(int argc, char **argv)
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("kio_aisearch"));
     KLocalizedString::setApplicationDomain(QByteArrayLiteral("kio_aisearch"));
+    const QString userLocaleDir = QDir::homePath() + QStringLiteral("/.local/share/locale");
+    if (QDir(userLocaleDir).exists()) {
+        KLocalizedString::addDomainLocaleDir(QByteArrayLiteral("kio_aisearch"), userLocaleDir);
+    }
     if (argc != 4) {
         return 1;
     }

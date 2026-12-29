@@ -6,6 +6,7 @@
 #include "exif_classifier.h"
 #include "folder_advisor.h"
 #include "siglip_engine.h"
+#include "text_embedder.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -685,6 +686,7 @@ int main(int argc, char **argv)
 
     const int minSidePx = 128;
     SiglipEngine engine;
+    TextEmbedder docEmbedder;
 #if defined(HAVE_FFMPEG) && defined(HAVE_TINYASR)
     TinyAsrRuntime asrRuntime;
 #endif
@@ -742,6 +744,71 @@ int main(int argc, char **argv)
         }
         res.insert(QStringLiteral("mtime"), static_cast<qint64>(mtime));
         res.insert(QStringLiteral("size"), static_cast<qint64>(fsize));
+
+        if (media == QLatin1String("document")) {
+            const auto modelInfo = TextEmbedder::resolveInstalledModel();
+            if (!modelInfo.has_value()) {
+                res.insert(QStringLiteral("ok"), false);
+                res.insert(QStringLiteral("skip"), false);
+                res.insert(QStringLiteral("fatalEnv"), true);
+                res.insert(QStringLiteral("error"), QStringLiteral("No document embedding model installed"));
+                emitJson(protoOut, res);
+                continue;
+            }
+            const QString docText = extractDocumentText(path);
+            const auto chunks = chunkDocumentText(docText);
+            if (chunks.empty()) {
+                res.insert(QStringLiteral("ok"), false);
+                res.insert(QStringLiteral("skip"), true);
+                res.insert(QStringLiteral("error"), QStringLiteral("No extractable text in document"));
+                emitJson(protoOut, res);
+                continue;
+            }
+            QJsonArray chunksArr;
+            std::string encErr;
+            bool fatalEnv = false;
+            for (const auto &ch : chunks) {
+                const auto emb = docEmbedder.encodePassage(ch.text, &encErr);
+                if (!emb.has_value()) {
+                    if (encErr.find("not installed") != std::string::npos
+                        || encErr.find("backend plugins") != std::string::npos) {
+                        fatalEnv = true;
+                        break;
+                    }
+                    continue;
+                }
+                const DocQuantizedEmbedding qemb = DocQuantizedEmbedding::quantize(*emb);
+                QByteArray qBytes(reinterpret_cast<const char *>(qemb.q.data()),
+                                  static_cast<qsizetype>(qemb.q.size()));
+                QJsonObject co;
+                co.insert(QStringLiteral("idx"), ch.chunkIdx);
+                co.insert(QStringLiteral("snippet"), ch.snippet);
+                co.insert(QStringLiteral("scale"), static_cast<double>(qemb.scale));
+                co.insert(QStringLiteral("q"), QString::fromLatin1(qBytes.toBase64()));
+                chunksArr.append(co);
+            }
+            if (fatalEnv) {
+                res.insert(QStringLiteral("ok"), false);
+                res.insert(QStringLiteral("skip"), false);
+                res.insert(QStringLiteral("fatalEnv"), true);
+                res.insert(QStringLiteral("error"), QString::fromStdString(encErr));
+                emitJson(protoOut, res);
+                continue;
+            }
+            if (chunksArr.isEmpty()) {
+                res.insert(QStringLiteral("ok"), false);
+                res.insert(QStringLiteral("skip"), true);
+                res.insert(QStringLiteral("error"), QString::fromStdString(encErr.empty() ? "Failed encoding document chunks" : encErr));
+                emitJson(protoOut, res);
+                continue;
+            }
+            res.insert(QStringLiteral("ok"), true);
+            res.insert(QStringLiteral("model"), QString::fromStdString(docEmbedder.modelId()));
+            res.insert(QStringLiteral("chunks"), chunksArr);
+            res.insert(QStringLiteral("rssMb"), currentRssMb());
+            emitJson(protoOut, res);
+            continue;
+        }
 
         if (media == QLatin1String("audio")) {
 #if defined(HAVE_FFMPEG) && defined(HAVE_TINYASR)
@@ -938,6 +1005,7 @@ int main(int argc, char **argv)
         emitJson(protoOut, res);
     }
 
+    docEmbedder.releaseSession();
     engine.releaseAllSessions();
     if (protoOut != stdout) {
         std::fclose(protoOut);

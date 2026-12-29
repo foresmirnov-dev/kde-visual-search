@@ -32,8 +32,14 @@ add_library(kde_visual_search_core STATIC
     src/bpe_tokenizer.cpp
     src/exif_classifier.h
     src/exif_classifier.cpp
+    src/fuzzy_match.h
+    src/fuzzy_match.cpp
+    src/model_catalog.h
+    src/model_catalog.cpp
     src/siglip_engine.h
     src/siglip_engine.cpp
+    src/text_embedder.h
+    src/text_embedder.cpp
     src/vector_store.h
     src/vector_store.cpp
     src/folder_advisor.h
@@ -101,7 +107,9 @@ target_link_libraries(kde-visual-search PRIVATE
 
 add_library(kio_aisearch MODULE
     kio/kio_aisearch.cpp
+    src/fuzzy_match.cpp
 )
+target_include_directories(kio_aisearch PRIVATE src)
 set_target_properties(kio_aisearch PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/kf6/kio"
@@ -148,10 +156,22 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.KdeVisualSearch1.service
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kde-visual-searchd.service
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/systemd/user"
 )
+install(PROGRAMS scripts/download-models.sh
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/kde-visual-search"
+)
 
 if(BUILD_TESTING)
-    add_executable(test_visual_search tests/test_visual_search.cpp)
-    target_link_libraries(test_visual_search PRIVATE kde_visual_search_core)
+    add_executable(test_visual_search
+        tests/test_visual_search.cpp
+        src/krunner_adaptor.cpp
+        src/search_service.cpp
+    )
+    target_link_libraries(test_visual_search PRIVATE
+        kde_visual_search_core
+        Qt6::DBus
+        KF6::I18n
+        KF6::CoreAddons
+    )
     add_test(NAME test_visual_search COMMAND test_visual_search)
 endif()
 

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "siglip_engine.h"
+#include "text_embedder.h"
 
 #include <QString>
 #include <QStringList>
@@ -48,6 +49,45 @@ struct SpeechSegment {
     QString text;
 };
 
+struct DocChunkInput {
+    int chunkIdx = 0;
+    QString snippet;
+    DocQuantizedEmbedding qemb;
+};
+
+struct DocSearchHit {
+    int64_t fileId = 0;
+    QString path;
+    int64_t mtime = 0;
+    int chunkIdx = 0;
+    float score = 0.0f;
+    QString snippet;
+};
+
+struct RrfRankedItem {
+    QString path;
+    QString reason;
+    QString snippet;
+    double rawScore = 0.0;
+};
+
+struct RrfFusedItem {
+    QString path;
+    double rrfScore = 0.0;
+    bool inExact = false;
+    bool inSemantic = false;
+    QString exactReason;
+    QString semanticSnippet;
+};
+
+/// Reciprocal Rank Fusion (k=60) combining Baloo exact document hits with semantic `doc_chunks` hits.
+std::vector<RrfFusedItem> fuseRrfRankings(const std::vector<RrfRankedItem> &exactRanked,
+                                          const std::vector<RrfRankedItem> &semanticRanked,
+                                          double k = 60.0,
+                                          double exactWeight = 1.0,
+                                          double semanticWeight = 1.0,
+                                          int limit = 60);
+
 struct SearchHit {
     PhotoMeta meta;
     float score = 0.0f;
@@ -72,6 +112,8 @@ struct SearchOptions {
     QString excludePath;
     /// Collapse near-duplicate copies/resized variants (cosine >= 0.985) so burst shots don't flood top hits.
     bool collapseNearDuplicates = true;
+    /// Per-query statistical Z-score cutoff for Photos (`score >= mean + minPhotoZScore * effStd`).
+    float minPhotoZScore = 2.75f;
 };
 
 struct ParsedVisualQuery {
@@ -123,6 +165,24 @@ public:
                                              const QString &folderPrefix = {},
                                              int limit = 40,
                                              std::optional<PhotoKind> kindFilter = std::nullopt) const;
+
+    /// Document semantic chunk index (`doc_chunks` table, backward-compatible migration).
+    bool isDocumentUpToDate(const QString &path, int64_t mtime, int64_t size, const std::string &modelName) const;
+    bool upsertDocumentChunks(const QString &path,
+                              int64_t mtime,
+                              int64_t size,
+                              const std::string &modelName,
+                              const std::vector<DocChunkInput> &chunks);
+    bool markDocumentSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName);
+    std::size_t pruneMissingDocuments(const QStringList &knownRoots = {});
+    std::size_t pruneExcludedDocuments(const std::unordered_set<std::string> &allowedDocPaths,
+                                       const QStringList &scannedRoots);
+    std::vector<DocSearchHit> searchDocuments(const DocQuantizedEmbedding &qQuery,
+                                              const QString &folderPrefix = {},
+                                              int limit = 40,
+                                              float minScore = 0.25f) const;
+    std::size_t documentCount() const;
+    std::size_t documentChunkCount() const;
 
     /// Retroactively classify any rows with kind == Unknown using already-stored embeddings (0 vision inference!).
     std::size_t backfillUnknownKinds(const std::function<PhotoKind(const QuantizedEmbedding &)> &classifier);
@@ -189,6 +249,25 @@ private:
     std::vector<VideoFrameEntry> m_videoFrames;
     std::unordered_map<std::string, std::size_t> m_videoPathToIdx;
     std::unordered_map<std::string, std::pair<int64_t, int64_t>> m_skippedVideos;
+
+    // Document semantic chunks (`doc_files` + `doc_chunks`)
+    struct DocFileEntry {
+        int64_t fileId = 0;
+        QString path;
+        int64_t mtime = 0;
+        int64_t size = 0;
+        std::string model;
+    };
+    struct DocChunkEntry {
+        uint32_t docIdx = 0;
+        int chunkIdx = 0;
+        QString snippet;
+        DocQuantizedEmbedding qemb;
+    };
+    std::vector<DocFileEntry> m_docFiles;
+    std::vector<DocChunkEntry> m_docChunks;
+    std::unordered_map<std::string, std::size_t> m_docPathToIdx;
+    std::unordered_map<std::string, std::tuple<int64_t, int64_t, std::string>> m_skippedDocs;
 };
 
 /// Shared query execution helper (used by both SearchService daemon and CLI offline fallback).

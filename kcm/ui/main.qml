@@ -14,8 +14,8 @@ import org.kde.kcmutils as KCM
 KCM.SimpleKCM {
     id: root
 
-    implicitWidth: Kirigami.Units.gridUnit * 32
-    implicitHeight: Kirigami.Units.gridUnit * 28
+    implicitWidth: Kirigami.Units.gridUnit * 38
+    implicitHeight: Kirigami.Units.gridUnit * 44
 
     property bool showSkippedDetails: false
     property string pendingExcludePath: ""
@@ -76,9 +76,17 @@ KCM.SimpleKCM {
 
         Kirigami.InlineMessage {
             Layout.fillWidth: true
-            visible: kcm.serviceAvailable && kcm.modelsMissing
+            visible: kcm.modelsMissing
             type: Kirigami.MessageType.Warning
-            text: i18nc("@info", "Smart Search models are not installed yet. Run scripts/download-models.sh to enable visual indexing.")
+            text: i18nc("@info", "Smart Search models are not installed yet. Download them to enable local visual and speech search.")
+            actions: [
+                Kirigami.Action {
+                    icon.name: "download"
+                    text: i18nc("@action:button", "Download Models")
+                    enabled: !kcm.downloadingModels
+                    onTriggered: kcm.startModelDownload("--all")
+                }
+            ]
         }
 
         Kirigami.InlineMessage {
@@ -133,7 +141,9 @@ KCM.SimpleKCM {
             QQC2.Label {
                 Layout.fillWidth: true
                 Kirigami.FormData.label: i18nc("@label", "Documents:")
-                text: i18nc("@info", "PDF, office, text files and OCR scans are indexed via File Search (Baloo)")
+                text: kcm.indexedDocuments > 0
+                    ? i18nc("@info", "File Search (Baloo) + %1 semantically indexed documents (%2 chunks)", kcm.indexedDocuments, kcm.indexedDocChunks)
+                    : i18nc("@info", "PDF, office, text files and OCR scans are indexed via File Search (Baloo)")
                 wrapMode: Text.WordWrap
                 opacity: 0.78
             }
@@ -147,6 +157,97 @@ KCM.SimpleKCM {
 
             Kirigami.Separator {
                 Kirigami.FormData.isSection: true
+                Kirigami.FormData.label: i18nc("@title:group", "Local Models")
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Kirigami.FormData.label: i18nc("@label", "Installed Models:")
+                spacing: Kirigami.Units.smallSpacing
+
+                Repeater {
+                    model: kcm.modelEntries
+
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing
+
+                        Kirigami.Icon {
+                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                            source: parent.modelData.installed ? "data-success" : "download"
+                            color: parent.modelData.installed ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
+                        }
+
+                        QQC2.Label {
+                            text: parent.modelData.name
+                            font.weight: Font.Medium
+                        }
+
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            text: parent.modelData.statusText
+                            opacity: 0.8
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: Kirigami.Units.smallSpacing
+                    spacing: Kirigami.Units.smallSpacing
+
+                    QQC2.Button {
+                        icon.name: "download"
+                        text: i18nc("@action:button", "Download Models")
+                        enabled: !kcm.downloadingModels
+                        onClicked: kcm.startModelDownload(kcm.modelsMissing ? "--all" : "--all-with-docs")
+                    }
+
+                    QQC2.Button {
+                        visible: kcm.downloadingModels
+                        icon.name: "dialog-cancel"
+                        text: i18nc("@action:button", "Cancel")
+                        onClicked: kcm.cancelModelDownload()
+                    }
+                }
+
+                QQC2.ProgressBar {
+                    Layout.fillWidth: true
+                    visible: kcm.downloadingModels
+                    from: 0.0
+                    to: 1.0
+                    value: kcm.downloadProgress
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: kcm.downloadStatusText.length > 0
+                    text: kcm.downloadStatusText
+                    wrapMode: Text.WordWrap
+                    opacity: 0.82
+                }
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: kcm.downloadError.length > 0
+                    type: Kirigami.MessageType.Error
+                    text: kcm.downloadError
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: i18nc("@info", "Downloads run only when clicked and verify SHA-256 checksums. The background search daemon stays 100% offline.")
+                    wrapMode: Text.WordWrap
+                    font: Kirigami.Theme.smallFont
+                    opacity: 0.72
+                }
+            }
+
+            Kirigami.Separator {
+                Kirigami.FormData.isSection: true
                 Kirigami.FormData.label: i18nc("@title:group", "Behavior & Privacy")
             }
 
@@ -155,6 +256,13 @@ KCM.SimpleKCM {
                 text: i18nc("@option:check", "Recognize text inside images and scanned PDFs locally")
                 checked: kcm.ocrEnabled
                 onToggled: kcm.ocrEnabled = checked
+            }
+
+            QQC2.CheckBox {
+                Kirigami.FormData.label: i18nc("@label", "Semantic Documents:")
+                text: i18nc("@option:check", "Index PDF, Markdown, TXT and DOCX by meaning locally (opt-in)")
+                checked: kcm.docSemanticEnabled
+                onToggled: kcm.docSemanticEnabled = checked
             }
 
             QQC2.Label {

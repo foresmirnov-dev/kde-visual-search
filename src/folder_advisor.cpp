@@ -89,6 +89,14 @@ bool isAudioExt(std::string_view extLower)
     return kAud.count(extLower) > 0;
 }
 
+bool isDocumentExt(std::string_view extLower)
+{
+    static const std::unordered_set<std::string_view> kDocs = {
+        "pdf", "md", "txt", "docx",
+    };
+    return kDocs.count(extLower) > 0;
+}
+
 bool isQaOrTempFileName(std::string_view fnameLower)
 {
     return fnameLower.starts_with("qa_sheet")
@@ -338,6 +346,7 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                 bool isVideo;
                 bool isRaw;
                 bool isAudio;
+                bool isDoc;
             };
             std::vector<PendingEntry> pendingFiles;
             std::unordered_set<std::string> processedStems;
@@ -408,7 +417,10 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     const bool rawImg = !stdImg && isCameraRawExt(extSv);
                     const bool vid = !stdImg && !rawImg && isVideoExt(extSv);
                     const bool aud = !stdImg && !rawImg && !vid && isAudioExt(extSv);
-                    if (!stdImg && !rawImg && !vid && !aud) {
+                    const bool doc = settings.collectDocuments && !stdImg && !rawImg && !vid && !aud
+                        && report.candidateDocuments.size() < settings.maxDocumentsPerScan
+                        && isDocumentExt(extSv);
+                    if (!stdImg && !rawImg && !vid && !aud && !doc) {
                         continue;
                     }
                     if (isQaOrTempFileName(lower)) {
@@ -418,7 +430,7 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     if (stdImg) {
                         processedStems.emplace(stemOf(lower));
                     }
-                    pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg, aud});
+                    pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg, aud, doc});
                 } else if (dtype == DT_UNKNOWN) {
                     struct stat st {};
                     if (::fstatat(dfd, cname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
@@ -431,7 +443,10 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                         const bool rawImg = !stdImg && isCameraRawExt(extSv);
                         const bool vid = !stdImg && !rawImg && isVideoExt(extSv);
                         const bool aud = !stdImg && !rawImg && !vid && isAudioExt(extSv);
-                        if (!stdImg && !rawImg && !vid && !aud) continue;
+                        const bool doc = settings.collectDocuments && !stdImg && !rawImg && !vid && !aud
+                            && report.candidateDocuments.size() < settings.maxDocumentsPerScan
+                            && isDocumentExt(extSv);
+                        if (!stdImg && !rawImg && !vid && !aud && !doc) continue;
                         if (isQaOrTempFileName(lower)) {
                             ++report.skippedQaFiles;
                             continue;
@@ -439,7 +454,7 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                         if (stdImg) {
                             processedStems.emplace(stemOf(lower));
                         }
-                        pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg, aud});
+                        pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg, aud, doc});
                     }
                 }
             }
@@ -535,6 +550,13 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     if (fsize < settings.minAudioSizeBytes || fsize > settings.maxAudioSizeBytes) {
                         continue;
                     }
+                } else if (pe.isDoc) {
+                    if (fsize < settings.minDocSizeBytes || fsize > settings.maxDocSizeBytes) {
+                        continue;
+                    }
+                    if (report.candidateDocuments.size() >= settings.maxDocumentsPerScan) {
+                        continue;
+                    }
                 } else {
                     if (fsize <= 0 || fsize > settings.maxFileSizeBytes) {
                         continue;
@@ -550,6 +572,8 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     report.candidateVideos.push_back(CandidateFile{fullQ, mtime, fsize});
                 } else if (pe.isAudio) {
                     report.candidateAudio.push_back(CandidateFile{fullQ, mtime, fsize});
+                } else if (pe.isDoc) {
+                    report.candidateDocuments.push_back(CandidateFile{fullQ, mtime, fsize});
                 } else {
                     report.candidateImages.push_back(fullQ);
                     report.candidateImageFiles.push_back(CandidateFile{fullQ, mtime, fsize});

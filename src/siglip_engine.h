@@ -86,6 +86,10 @@ public:
     PhotoKind classifyEmbedding(const Embedding &emb) noexcept;
     PhotoKind classifyQuantized(const QuantizedEmbedding &qemb) noexcept;
 
+    /// Zero-shot visual-vs-abstract concreteness margin for a query embedding (~0.001 ms, cached anchors).
+    /// Positive = concrete visible scene/object; low/negative = abstract legal/administrative concept.
+    float visualConcreteness(const Embedding &queryEmb) noexcept;
+
     void releaseVisionSession() noexcept;
     void releaseAllSessions() noexcept;
 
@@ -116,10 +120,13 @@ private:
     std::list<std::pair<std::string, Embedding>> m_textLru;
     std::unordered_map<std::string, decltype(m_textLru)::iterator> m_textLruMap;
 
-    // Cached zero-shot text anchors for PhotoKind classification.
+    // Cached zero-shot text anchors for PhotoKind classification & visual concreteness.
     std::mutex m_anchorMutex;
     bool m_anchorsReady = false;
     std::array<Embedding, 5> m_kindAnchors{};
+    bool m_concAnchorsReady = false;
+    Embedding m_visAnchor{};
+    Embedding m_absAnchor{};
 };
 
 } // namespace KdeVisualSearch

@@ -7,6 +7,7 @@
 
 #include "folder_advisor.h"
 #include "siglip_engine.h"
+#include "text_embedder.h"
 #include "vector_store.h"
 
 #include <KDirWatch>
@@ -45,6 +46,10 @@ public:
                                       int limit,
                                       float floorScore = 0.045f,
                                       const QString &folderPrefix = {});
+    std::vector<DocSearchHit> searchDocumentsSync(const QString &query,
+                                                  int limit = 40,
+                                                  float minScore = 0.25f,
+                                                  const QString &folderPrefix = {});
     std::vector<PhotoMeta> recentPhotos(int limit,
                                         bool includeNoise = false,
                                         const QString &folderPrefix = {}) const;
@@ -52,6 +57,7 @@ public:
 public Q_SLOTS:
     QString SearchJson(const QString &query, int limit, double minScore);
     QString SearchInFolderJson(const QString &query, const QString &folderPrefix, int limit, double minScore);
+    QString SearchDocumentsJson(const QString &query, const QString &folderPrefix, int limit, double minScore);
     QString SimilarJson(const QString &imagePath, int limit);
     QString EstimateJson(const QString &folder);
     QString AdvisorJson();
@@ -76,6 +82,7 @@ private:
     void indexingLoop(ScanSettings settings);
 
     SiglipEngine m_engine;
+    TextEmbedder m_docEmbedder;
     VectorStore m_store;
     QTimer m_idleTimer;
     QTimer m_watchDebounceTimer;

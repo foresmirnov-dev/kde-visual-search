@@ -269,6 +269,7 @@ void SiglipEngine::setConfig(const SiglipConfig &cfg)
         {
             std::lock_guard<std::mutex> lk(m_anchorMutex);
             m_anchorsReady = false;
+            m_concAnchorsReady = false;
         }
     }
 }
@@ -591,6 +592,56 @@ PhotoKind SiglipEngine::classifyQuantized(const QuantizedEmbedding &qemb) noexce
         scores[i] = qemb.dotWithFloat(anchors[i]);
     }
     return pickKindFromAnchorScores(scores);
+}
+
+float SiglipEngine::visualConcreteness(const Embedding &queryEmb) noexcept
+{
+    Embedding vis{};
+    Embedding abs{};
+    {
+        std::lock_guard<std::mutex> lock(m_anchorMutex);
+        if (!m_concAnchorsReady) {
+            auto buildAvg = [this](std::initializer_list<const char *> prompts, Embedding &dst) -> bool {
+                Embedding acc{};
+                int n = 0;
+                for (const char *p : prompts) {
+                    auto emb = encodeText(QString::fromLatin1(p));
+                    if (!emb.has_value()) continue;
+                    for (std::size_t d = 0; d < kEmbeddingDim; ++d) {
+                        acc[d] += (*emb)[d];
+                    }
+                    ++n;
+                }
+                return n > 0 && l2Normalize(acc.data(), kEmbeddingDim, dst);
+            };
+            const bool okVis = buildAvg(
+                {
+                    "a photo of a physical object, person, worker, animal, nature landscape, building, vehicle, tool, indoor office or kitchen",
+                    "a photo of a concrete visible real-world scene, fire, equipment, helmet, road, forest, river or street",
+                },
+                m_visAnchor);
+            const bool okAbs = buildAvg(
+                {
+                    "a photo of abstract legal regulation, bureaucratic rule, compliance, obligation, methodology, decree or qualification",
+                    "a photo of non-visual administrative concept, legal liability, concentration level, duration, frequency, authorization or probability",
+                },
+                m_absAnchor);
+            if (!okVis || !okAbs) {
+                return 1.0f; // Graceful neutral fallback when text model is unavailable
+            }
+            m_concAnchorsReady = true;
+        }
+        vis = m_visAnchor;
+        abs = m_absAnchor;
+    }
+
+    float dVis = 0.0f;
+    float dAbs = 0.0f;
+    for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
+        dVis += queryEmb[i] * vis[i];
+        dAbs += queryEmb[i] * abs[i];
+    }
+    return dVis - dAbs;
 }
 
 void SiglipEngine::releaseVisionSession() noexcept

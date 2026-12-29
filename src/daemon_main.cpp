@@ -11,6 +11,7 @@
 #include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusError>
+#include <QDir>
 #include <QSocketNotifier>
 #include <QTimer>
 
@@ -39,6 +40,10 @@ int main(int argc, char **argv)
     app.setApplicationName(QStringLiteral("kde-visual-searchd"));
     app.setApplicationVersion(QStringLiteral("0.2.0"));
     KLocalizedString::setApplicationDomain(QByteArrayLiteral("kde-visual-search"));
+    const QString userLocaleDir = QDir::homePath() + QStringLiteral("/.local/share/locale");
+    if (QDir(userLocaleDir).exists()) {
+        KLocalizedString::addDomainLocaleDir(QByteArrayLiteral("kde-visual-search"), userLocaleDir);
+    }
 
     // Async-signal-safe POSIX signal forwarding into Qt event loop.
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, g_sigFd) == 0) {

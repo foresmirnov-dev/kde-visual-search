@@ -14,10 +14,13 @@ find_package(KF6KIO REQUIRED)
 add_definitions(-DTRANSLATION_DOMAIN=\"kcm_smartsearch\")
 
 kcmutils_add_qml_kcm(kcm_smartsearch
-    SOURCES main.cpp
+    SOURCES
+        main.cpp
+        ../src/model_catalog.cpp
     INSTALL_NAMESPACE "plasma/kcms/systemsettings"
 )
 set_target_properties(kcm_smartsearch PROPERTIES PREFIX "")
+target_include_directories(kcm_smartsearch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 
 target_link_libraries(kcm_smartsearch PRIVATE
     Qt6::Gui

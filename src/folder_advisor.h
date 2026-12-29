@@ -34,6 +34,7 @@ struct AdvisorReport {
     std::vector<CandidateFile> candidateImageFiles;
     std::vector<CandidateFile> candidateVideos;
     std::vector<CandidateFile> candidateAudio;
+    std::vector<CandidateFile> candidateDocuments;
     std::size_t skippedRawDuplicates = 0;
     std::size_t skippedQaFiles = 0;
     QStringList recommendedBalooExcludes;
@@ -48,6 +49,10 @@ struct ScanSettings {
     qint64 maxVideoSizeBytes = 10LL * 1024 * 1024 * 1024;
     qint64 minAudioSizeBytes = 4LL * 1024;
     qint64 maxAudioSizeBytes = 500LL * 1024 * 1024;
+    bool collectDocuments = false;
+    qint64 minDocSizeBytes = 16;
+    qint64 maxDocSizeBytes = 50LL * 1024 * 1024;
+    std::size_t maxDocumentsPerScan = 2000;
 };
 
 /// Reads default user content folders + respects ~/.config/baloofilerc exclude folders.

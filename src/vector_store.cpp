@@ -4,6 +4,7 @@
 */
 
 #include "vector_store.h"
+#include "fuzzy_match.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -354,6 +355,24 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
         CREATE TRIGGER IF NOT EXISTS video_speech_ad AFTER DELETE ON video_speech BEGIN
             INSERT INTO video_speech_fts(video_speech_fts, rowid, text) VALUES('delete', old.id, old.text);
         END;
+        CREATE TABLE IF NOT EXISTS doc_files (
+            file_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            path TEXT NOT NULL UNIQUE,
+            mtime INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            model TEXT NOT NULL,
+            status INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS doc_chunks (
+            file_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            mtime INTEGER NOT NULL,
+            chunk_idx INTEGER NOT NULL,
+            snippet TEXT NOT NULL,
+            vec_int8 BLOB NOT NULL,
+            PRIMARY KEY (file_id, chunk_idx)
+        );
+        CREATE INDEX IF NOT EXISTS idx_doc_chunks_path ON doc_chunks(path);
     )SQL";
 
     char *errMsg = nullptr;
@@ -430,6 +449,10 @@ void VectorStore::close()
     m_videoFrames.clear();
     m_videoPathToIdx.clear();
     m_skippedVideos.clear();
+    m_docFiles.clear();
+    m_docChunks.clear();
+    m_docPathToIdx.clear();
+    m_skippedDocs.clear();
 }
 
 bool isAudioMediaPath(const QString &path)
@@ -477,6 +500,10 @@ bool VectorStore::loadCacheLocked()
     m_videoFrames.clear();
     m_videoPathToIdx.clear();
     m_skippedVideos.clear();
+    m_docFiles.clear();
+    m_docChunks.clear();
+    m_docPathToIdx.clear();
+    m_skippedDocs.clear();
     if (!m_db) return false;
 
     // Pre-reserve exact capacity from COUNT(*) to prevent 2x reallocation spikes at 50k-200k photos!
@@ -612,6 +639,64 @@ bool VectorStore::loadCacheLocked()
                     m_videoFrames.push_back(fe);
                 }
                 sqlite3_finalize(fStmt);
+            }
+        }
+    }
+
+    // Load document files & semantic chunks (`doc_files` + `doc_chunks`).
+    {
+        sqlite3_stmt *dStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "SELECT file_id, path, mtime, size, model, status FROM doc_files", -1, &dStmt, nullptr)
+            == SQLITE_OK) {
+            std::unordered_map<int64_t, uint32_t> fileIdToDocIdx;
+            while (sqlite3_step(dStmt) == SQLITE_ROW) {
+                const auto *pathTxt = reinterpret_cast<const char *>(sqlite3_column_text(dStmt, 1));
+                if (!pathTxt) continue;
+                const int64_t fileId = sqlite3_column_int64(dStmt, 0);
+                const int64_t mtime = sqlite3_column_int64(dStmt, 2);
+                const int64_t size = sqlite3_column_int64(dStmt, 3);
+                const auto *modelTxt = reinterpret_cast<const char *>(sqlite3_column_text(dStmt, 4));
+                const std::string model = modelTxt ? std::string(modelTxt) : std::string();
+                const int status = sqlite3_column_int(dStmt, 5);
+                if (status == 0) {
+                    m_skippedDocs[pathTxt] = {mtime, size, model};
+                    continue;
+                }
+                const uint32_t idx = static_cast<uint32_t>(m_docFiles.size());
+                m_docPathToIdx[pathTxt] = idx;
+                fileIdToDocIdx[fileId] = idx;
+                m_docFiles.push_back(DocFileEntry{fileId, QString::fromUtf8(pathTxt), mtime, size, model});
+            }
+            sqlite3_finalize(dStmt);
+
+            if (!m_docFiles.empty()) {
+                sqlite3_stmt *cStmt = nullptr;
+                if (sqlite3_prepare_v2(m_db,
+                                       "SELECT file_id, chunk_idx, snippet, vec_int8 FROM doc_chunks",
+                                       -1,
+                                       &cStmt,
+                                       nullptr)
+                    == SQLITE_OK) {
+                    while (sqlite3_step(cStmt) == SQLITE_ROW) {
+                        const int64_t fileId = sqlite3_column_int64(cStmt, 0);
+                        auto fit = fileIdToDocIdx.find(fileId);
+                        if (fit == fileIdToDocIdx.end()) continue;
+                        const int blobBytes = sqlite3_column_bytes(cStmt, 3);
+                        const void *blob = sqlite3_column_blob(cStmt, 3);
+                        DocQuantizedEmbedding qemb;
+                        if (!DocQuantizedEmbedding::deserialize(blob, static_cast<std::size_t>(std::max(0, blobBytes)), qemb)) {
+                            continue;
+                        }
+                        const auto *snipTxt = reinterpret_cast<const char *>(sqlite3_column_text(cStmt, 2));
+                        DocChunkEntry ce;
+                        ce.docIdx = fit->second;
+                        ce.chunkIdx = sqlite3_column_int(cStmt, 1);
+                        ce.snippet = snipTxt ? QString::fromUtf8(snipTxt) : QString();
+                        ce.qemb = std::move(qemb);
+                        m_docChunks.push_back(std::move(ce));
+                    }
+                    sqlite3_finalize(cStmt);
+                }
             }
         }
     }
@@ -1426,10 +1511,11 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_db || limit <= 0 || m_videos.empty()) return {};
 
+    const QString normQuery = normalizeFuzzyToken(query);
     // Build safe FTS5 prefix query from alphanumeric tokens (bounded to 16 tokens against FTS DoS).
     QStringList ftsTokens;
     QString cur;
-    for (const QChar ch : query) {
+    for (const QChar ch : normQuery) {
         if (ch.isLetterOrNumber()) {
             cur.append(ch);
         } else {
@@ -1501,6 +1587,96 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
         hits.push_back(SearchHit{vm, score, tsSec, true, snippet});
     }
     sqlite3_finalize(stmt);
+
+    // Fuzzy fallback when exact FTS5 returned fewer than 3 hits: tolerates typos (Damerau-Levenshtein),
+    // ё->е, RU/EN inflections, and minor ASR transcription slips.
+    if (static_cast<int>(hits.size()) < std::min(limit, 3)) {
+        const QStringList qTokens = tokenizeForFuzzy(query, 3);
+        if (!qTokens.isEmpty() && qTokens.size() <= 8) {
+            sqlite3_stmt *fStmt = nullptr;
+            if (sqlite3_prepare_v2(m_db, "SELECT path, timestamp_sec, text FROM video_speech", -1, &fStmt, nullptr)
+                == SQLITE_OK) {
+                struct FuzzyCand {
+                    PhotoMeta meta;
+                    int tsSec = 0;
+                    int totalDist = 0;
+                    QString snippet;
+                };
+                std::vector<FuzzyCand> cands;
+                cands.reserve(32);
+
+                while (sqlite3_step(fStmt) == SQLITE_ROW) {
+                    const auto *pathTxt = reinterpret_cast<const char *>(sqlite3_column_text(fStmt, 0));
+                    const auto *textTxt = reinterpret_cast<const char *>(sqlite3_column_text(fStmt, 2));
+                    if (!pathTxt || !textTxt) continue;
+
+                    const std::string key(pathTxt);
+                    auto vit = m_videoPathToIdx.find(key);
+                    if (vit == m_videoPathToIdx.end()) continue;
+                    const PhotoMeta &vm = m_videos[vit->second];
+                    if (kindFilter.has_value() && vm.kind != *kindFilter) continue;
+                    if (!normFolder.isEmpty() && !vm.path.startsWith(normFolder)) continue;
+
+                    const QString rawText = QString::fromUtf8(textTxt);
+                    const QStringList rowTokens = tokenizeForFuzzy(rawText, 2);
+                    if (rowTokens.isEmpty()) continue;
+
+                    int totalDist = 0;
+                    bool allMatched = true;
+                    QString firstMatchedWord;
+                    for (const QString &qt : qTokens) {
+                        int bestD = 999;
+                        QString bestWord;
+                        for (const QString &rt : rowTokens) {
+                            int d = 0;
+                            if (fuzzyTokenMatches(qt, rt, &d)) {
+                                if (d < bestD) {
+                                    bestD = d;
+                                    bestWord = rt;
+                                    if (bestD == 0) break;
+                                }
+                            }
+                        }
+                        if (bestD > 10) {
+                            allMatched = false;
+                            break;
+                        }
+                        if (firstMatchedWord.isEmpty()) firstMatchedWord = bestWord;
+                        totalDist += bestD;
+                    }
+                    if (!allMatched) continue;
+
+                    const int tsSec = std::max(0, sqlite3_column_int(fStmt, 1));
+                    QString snip = rawText.simplified();
+                    if (snip.size() > 96) {
+                        const qsizetype pos = firstMatchedWord.isEmpty()
+                            ? -1
+                            : normalizeFuzzyToken(snip).indexOf(firstMatchedWord);
+                        if (pos > 28) {
+                            const qsizetype start = std::max<qsizetype>(0, pos - 24);
+                            snip = QStringLiteral("…") + snip.mid(start, 90).trimmed() + QStringLiteral("…");
+                        } else {
+                            snip = snip.left(93).trimmed() + QStringLiteral("…");
+                        }
+                    }
+                    cands.push_back(FuzzyCand{vm, tsSec, totalDist, std::move(snip)});
+                }
+                sqlite3_finalize(fStmt);
+
+                std::stable_sort(cands.begin(), cands.end(), [](const FuzzyCand &a, const FuzzyCand &b) {
+                    return a.totalDist < b.totalDist;
+                });
+                for (auto &fc : cands) {
+                    if (static_cast<int>(hits.size()) >= limit) break;
+                    if (!videoDedup.accept(fc.meta)) continue;
+                    const float avgDist = static_cast<float>(fc.totalDist) / static_cast<float>(qTokens.size());
+                    const float score = std::clamp(0.49f - 0.06f * avgDist, 0.30f, 0.49f);
+                    hits.push_back(SearchHit{std::move(fc.meta), score, fc.tsSec, true, std::move(fc.snippet)});
+                }
+            }
+        }
+    }
+
     return hits;
 }
 
@@ -1588,6 +1764,9 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
 
         std::vector<float> docDistScores;
         std::vector<ScoredCand> photoCands;
+        double scoreSum = 0.0;
+        double scoreSumSq = 0.0;
+        std::size_t scannedCount = 0;
         const float preLexFloor = lexTerms.isEmpty() ? photoFloor : (photoFloor - 0.015f);
         for (std::size_t i = 0; i < n; ++i) {
             const uint8_t k = m_kinds[i];
@@ -1600,6 +1779,9 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             if (hasFolder && !m_meta[i].path.startsWith(normFolder)) continue;
 
             const float semScore = m_vectors[i].dotWith(qQuery);
+            scoreSum += static_cast<double>(semScore);
+            scoreSumSq += static_cast<double>(semScore) * static_cast<double>(semScore);
+            ++scannedCount;
             if (trackDocDist) docDistScores.push_back(semScore);
             if (semScore >= photoFloor) {
                 photoCands.push_back(ScoredCand{semScore, i, false, -1, false});
@@ -1615,9 +1797,24 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             }
         }
 
+        // Per-query statistical Z-score filter for Photos (0 ms overhead, computed in the same pass):
+        // Abstract non-visual words ("концентрацию", "договор", "регламент", "приказ", "compliance") produce
+        // a shifted flat background distribution, whereas genuine visual hits stand out cleanly above mean + z * effStd.
+        float statMinFloor = photoFloor;
+        if (calibrate && scannedCount >= 30 && hasKind && *opts.kindFilter == PhotoKind::Photo) {
+            const double mean = scoreSum / static_cast<double>(scannedCount);
+            const double var = std::max(0.0, scoreSumSq / static_cast<double>(scannedCount) - mean * mean);
+            const double sd = std::sqrt(var);
+            // Clamp effective std so narrow abstract queries cannot inflate Z-scores and rich multi-hit
+            // visual collections ("храм", "сварщик") are not penalized for a heavy right tail.
+            const double effStd = std::clamp(sd, 0.0180, 0.0200);
+            const double zFloor = mean + static_cast<double>(opts.minPhotoZScore) * effStd;
+            statMinFloor = std::max(statMinFloor, static_cast<float>(zFloor));
+        }
+
         // For scanned-document image search, require a real peak above the collection median
         // so generic text-bearing queries ("mars codex") don't flood results with every scanned page.
-        float docMinFloor = photoFloor;
+        float docMinFloor = statMinFloor;
         if (trackDocDist && docDistScores.size() >= 15) {
             const std::size_t midIdx = docDistScores.size() / 2;
             std::nth_element(docDistScores.begin(),
@@ -1836,6 +2033,451 @@ std::size_t VectorStore::countByKind(PhotoKind k) const
     return m_kindCounts[kindSlot(k)];
 }
 
+bool VectorStore::isDocumentUpToDate(const QString &path,
+                                     int64_t mtime,
+                                     int64_t size,
+                                     const std::string &modelName) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const std::string key = QDir::cleanPath(path).toUtf8().toStdString();
+    if (auto it = m_docPathToIdx.find(key); it != m_docPathToIdx.end()) {
+        const auto &df = m_docFiles[it->second];
+        return df.mtime == mtime && df.size == size && df.model == modelName;
+    }
+    if (auto it = m_skippedDocs.find(key); it != m_skippedDocs.end()) {
+        return std::get<0>(it->second) == mtime && std::get<1>(it->second) == size
+            && std::get<2>(it->second) == modelName;
+    }
+    return false;
+}
+
+bool VectorStore::upsertDocumentChunks(const QString &path,
+                                       int64_t mtime,
+                                       int64_t size,
+                                       const std::string &modelName,
+                                       const std::vector<DocChunkInput> &chunks)
+{
+    if (chunks.empty()) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return false;
+
+    const QString normPath = QDir::cleanPath(path);
+    const QByteArray utf8Path = normPath.toUtf8();
+
+    if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        return false;
+    }
+
+    bool ok = true;
+    int64_t fileId = 0;
+
+    sqlite3_stmt *fStmt = nullptr;
+    const char *fSql = R"SQL(
+        INSERT INTO doc_files(path, mtime, size, model, status)
+        VALUES(?1, ?2, ?3, ?4, 1)
+        ON CONFLICT(path) DO UPDATE SET
+            mtime=excluded.mtime,
+            size=excluded.size,
+            model=excluded.model,
+            status=1
+    )SQL";
+    if (sqlite3_prepare_v2(m_db, fSql, -1, &fStmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(fStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(fStmt, 2, mtime);
+        sqlite3_bind_int64(fStmt, 3, size);
+        sqlite3_bind_text(fStmt, 4, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
+        ok = (sqlite3_step(fStmt) == SQLITE_DONE);
+        sqlite3_finalize(fStmt);
+    } else {
+        ok = false;
+    }
+
+    if (ok) {
+        sqlite3_stmt *idStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "SELECT file_id FROM doc_files WHERE path = ?1", -1, &idStmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(idStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+            if (sqlite3_step(idStmt) == SQLITE_ROW) {
+                fileId = sqlite3_column_int64(idStmt, 0);
+            } else {
+                ok = false;
+            }
+            sqlite3_finalize(idStmt);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        sqlite3_stmt *delStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM doc_chunks WHERE file_id = ?1", -1, &delStmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(delStmt, 1, fileId);
+            ok = (sqlite3_step(delStmt) == SQLITE_DONE);
+            sqlite3_finalize(delStmt);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        sqlite3_stmt *insStmt = nullptr;
+        const char *insSql = R"SQL(
+            INSERT INTO doc_chunks(file_id, path, mtime, chunk_idx, snippet, vec_int8)
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+        )SQL";
+        if (sqlite3_prepare_v2(m_db, insSql, -1, &insStmt, nullptr) == SQLITE_OK) {
+            for (const auto &ch : chunks) {
+                const auto blob = ch.qemb.serialize();
+                const QByteArray snipUtf8 = ch.snippet.toUtf8();
+                sqlite3_reset(insStmt);
+                sqlite3_bind_int64(insStmt, 1, fileId);
+                sqlite3_bind_text(insStmt, 2, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+                sqlite3_bind_int64(insStmt, 3, mtime);
+                sqlite3_bind_int(insStmt, 4, ch.chunkIdx);
+                sqlite3_bind_text(insStmt, 5, snipUtf8.constData(), snipUtf8.size(), SQLITE_TRANSIENT);
+                sqlite3_bind_blob(insStmt, 6, blob.data(), static_cast<int>(blob.size()), SQLITE_TRANSIENT);
+                if (sqlite3_step(insStmt) != SQLITE_DONE) {
+                    ok = false;
+                    break;
+                }
+            }
+            sqlite3_finalize(insStmt);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (!ok || sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return false;
+    }
+
+    const std::string key(utf8Path.constData(), static_cast<std::size_t>(utf8Path.size()));
+    m_skippedDocs.erase(key);
+
+    uint32_t docIdx = 0;
+    if (auto it = m_docPathToIdx.find(key); it != m_docPathToIdx.end()) {
+        docIdx = static_cast<uint32_t>(it->second);
+        m_docFiles[docIdx] = DocFileEntry{fileId, normPath, mtime, size, modelName};
+        m_docChunks.erase(std::remove_if(m_docChunks.begin(), m_docChunks.end(),
+                                         [docIdx](const DocChunkEntry &ce) { return ce.docIdx == docIdx; }),
+                          m_docChunks.end());
+    } else {
+        docIdx = static_cast<uint32_t>(m_docFiles.size());
+        m_docPathToIdx[key] = docIdx;
+        m_docFiles.push_back(DocFileEntry{fileId, normPath, mtime, size, modelName});
+    }
+
+    for (const auto &ch : chunks) {
+        m_docChunks.push_back(DocChunkEntry{docIdx, ch.chunkIdx, ch.snippet, ch.qemb});
+    }
+    return true;
+}
+
+bool VectorStore::markDocumentSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return false;
+
+    const QByteArray utf8Path = QDir::cleanPath(path).toUtf8();
+    const char *sql = R"SQL(
+        INSERT INTO doc_files(path, mtime, size, model, status)
+        VALUES(?1, ?2, ?3, ?4, 0)
+        ON CONFLICT(path) DO UPDATE SET
+            mtime=excluded.mtime,
+            size=excluded.size,
+            model=excluded.model,
+            status=0
+    )SQL";
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 2, mtime);
+    sqlite3_bind_int64(stmt, 3, size);
+    sqlite3_bind_text(stmt, 4, modelName.c_str(), static_cast<int>(modelName.size()), SQLITE_TRANSIENT);
+    const bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+
+    if (ok) {
+        sqlite3_stmt *delStmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "DELETE FROM doc_chunks WHERE path = ?1", -1, &delStmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_text(delStmt, 1, utf8Path.constData(), utf8Path.size(), SQLITE_TRANSIENT);
+            sqlite3_step(delStmt);
+            sqlite3_finalize(delStmt);
+        }
+        const std::string key(utf8Path.constData(), static_cast<std::size_t>(utf8Path.size()));
+        m_skippedDocs[key] = {mtime, size, modelName};
+        if (m_docPathToIdx.count(key) > 0) {
+            loadCacheLocked();
+        }
+    }
+    return ok;
+}
+
+std::size_t VectorStore::pruneMissingDocuments(const QStringList &knownRoots)
+{
+    QStringList activeRoots;
+    for (const QString &root : knownRoots) {
+        const QFileInfo rfi(root);
+        if (!rfi.exists() || !rfi.isDir()) continue;
+        if (QDir(root).isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot)) continue;
+        QString norm = QDir::cleanPath(root);
+        if (!norm.endsWith(QLatin1Char('/'))) norm.append(QLatin1Char('/'));
+        activeRoots.push_back(norm);
+    }
+    auto underActive = [&](const QString &p) {
+        if (knownRoots.isEmpty()) return true;
+        for (const QString &ar : activeRoots) {
+            if (p.startsWith(ar)) return true;
+        }
+        return false;
+    };
+
+    std::vector<QString> missing;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto &df : m_docFiles) {
+            if (underActive(df.path) && !QFileInfo::exists(df.path)) {
+                missing.push_back(df.path);
+            }
+        }
+        for (const auto &[k, _] : m_skippedDocs) {
+            const QString sp = QString::fromUtf8(k.data(), static_cast<qsizetype>(k.size()));
+            if (underActive(sp) && !QFileInfo::exists(sp)) {
+                missing.push_back(sp);
+            }
+        }
+    }
+    if (missing.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return 0;
+    if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) return 0;
+
+    bool ok = true;
+    sqlite3_stmt *fStmt = nullptr;
+    sqlite3_stmt *cStmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM doc_files WHERE path = ?1", -1, &fStmt, nullptr) == SQLITE_OK
+        && sqlite3_prepare_v2(m_db, "DELETE FROM doc_chunks WHERE path = ?1", -1, &cStmt, nullptr) == SQLITE_OK) {
+        for (const QString &p : missing) {
+            const QByteArray u = p.toUtf8();
+            sqlite3_reset(fStmt);
+            sqlite3_bind_text(fStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+            sqlite3_reset(cStmt);
+            sqlite3_bind_text(cStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+            if (sqlite3_step(fStmt) != SQLITE_DONE || sqlite3_step(cStmt) != SQLITE_DONE) {
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        ok = false;
+    }
+    if (fStmt) sqlite3_finalize(fStmt);
+    if (cStmt) sqlite3_finalize(cStmt);
+    if (ok && sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        loadCacheLocked();
+        return missing.size();
+    }
+    sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return 0;
+}
+
+std::size_t VectorStore::pruneExcludedDocuments(const std::unordered_set<std::string> &allowedDocPaths,
+                                                const QStringList &scannedRoots)
+{
+    if (scannedRoots.isEmpty()) return 0;
+    QStringList activeRoots;
+    for (const QString &root : scannedRoots) {
+        const QFileInfo rfi(root);
+        if (!rfi.exists() || !rfi.isDir()) continue;
+        if (QDir(root).isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot)) continue;
+        QString norm = QDir::cleanPath(root);
+        if (!norm.endsWith(QLatin1Char('/'))) norm.append(QLatin1Char('/'));
+        activeRoots.push_back(norm);
+    }
+    if (activeRoots.isEmpty()) return 0;
+
+    std::vector<QString> toRemove;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto &df : m_docFiles) {
+            bool under = false;
+            for (const QString &ar : activeRoots) {
+                if (df.path.startsWith(ar)) {
+                    under = true;
+                    break;
+                }
+            }
+            if (!under) continue;
+            if (allowedDocPaths.find(df.path.toUtf8().toStdString()) == allowedDocPaths.end()) {
+                toRemove.push_back(df.path);
+            }
+        }
+    }
+    if (toRemove.empty()) return 0;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_db) return 0;
+    if (sqlite3_exec(m_db, "BEGIN TRANSACTION;", nullptr, nullptr, nullptr) != SQLITE_OK) return 0;
+    bool ok = true;
+    sqlite3_stmt *fStmt = nullptr;
+    sqlite3_stmt *cStmt = nullptr;
+    if (sqlite3_prepare_v2(m_db, "DELETE FROM doc_files WHERE path = ?1", -1, &fStmt, nullptr) == SQLITE_OK
+        && sqlite3_prepare_v2(m_db, "DELETE FROM doc_chunks WHERE path = ?1", -1, &cStmt, nullptr) == SQLITE_OK) {
+        for (const QString &p : toRemove) {
+            const QByteArray u = p.toUtf8();
+            sqlite3_reset(fStmt);
+            sqlite3_bind_text(fStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+            sqlite3_reset(cStmt);
+            sqlite3_bind_text(cStmt, 1, u.constData(), u.size(), SQLITE_TRANSIENT);
+            if (sqlite3_step(fStmt) != SQLITE_DONE || sqlite3_step(cStmt) != SQLITE_DONE) {
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        ok = false;
+    }
+    if (fStmt) sqlite3_finalize(fStmt);
+    if (cStmt) sqlite3_finalize(cStmt);
+    if (ok && sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        loadCacheLocked();
+        return toRemove.size();
+    }
+    sqlite3_exec(m_db, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return 0;
+}
+
+std::vector<DocSearchHit> VectorStore::searchDocuments(const DocQuantizedEmbedding &qQuery,
+                                                       const QString &folderPrefix,
+                                                       int limit,
+                                                       float minScore) const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (limit <= 0 || m_docChunks.empty() || qQuery.q.empty()) return {};
+
+    QString normFolder = folderPrefix.trimmed();
+    if (!normFolder.isEmpty()) {
+        normFolder = QDir::cleanPath(normFolder);
+        if (!normFolder.endsWith(QLatin1Char('/'))) normFolder.append(QLatin1Char('/'));
+    }
+
+    const std::size_t nd = m_docFiles.size();
+    std::vector<float> bestScore(nd, -1e9f);
+    std::vector<int> bestChunkIdx(nd, -1);
+    std::vector<const QString *> bestSnippet(nd, nullptr);
+
+    for (const auto &ce : m_docChunks) {
+        if (ce.docIdx >= nd) continue;
+        if (ce.qemb.q.size() != qQuery.q.size()) continue;
+        if (!normFolder.isEmpty() && !m_docFiles[ce.docIdx].path.startsWith(normFolder)) continue;
+        const float s = ce.qemb.dotWith(qQuery);
+        if (s > bestScore[ce.docIdx]) {
+            bestScore[ce.docIdx] = s;
+            bestChunkIdx[ce.docIdx] = ce.chunkIdx;
+            bestSnippet[ce.docIdx] = &ce.snippet;
+        }
+    }
+
+    std::vector<DocSearchHit> hits;
+    for (std::size_t i = 0; i < nd; ++i) {
+        if (bestScore[i] >= minScore && bestChunkIdx[i] >= 0) {
+            const auto &df = m_docFiles[i];
+            hits.push_back(DocSearchHit{
+                df.fileId,
+                df.path,
+                df.mtime,
+                bestChunkIdx[i],
+                bestScore[i],
+                bestSnippet[i] ? *bestSnippet[i] : QString(),
+            });
+        }
+    }
+
+    std::sort(hits.begin(), hits.end(), [](const DocSearchHit &a, const DocSearchHit &b) {
+        return a.score > b.score;
+    });
+    if (static_cast<int>(hits.size()) > limit) {
+        hits.resize(static_cast<std::size_t>(limit));
+    }
+    return hits;
+}
+
+std::size_t VectorStore::documentCount() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_docFiles.size();
+}
+
+std::size_t VectorStore::documentChunkCount() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_docChunks.size();
+}
+
+std::vector<RrfFusedItem> fuseRrfRankings(const std::vector<RrfRankedItem> &exactRanked,
+                                          const std::vector<RrfRankedItem> &semanticRanked,
+                                          double k,
+                                          double exactWeight,
+                                          double semanticWeight,
+                                          int limit)
+{
+    if (limit <= 0) return {};
+    const double safeK = std::max(1.0, k);
+    std::unordered_map<std::string, std::size_t> byPath;
+    std::vector<RrfFusedItem> fused;
+    fused.reserve(exactRanked.size() + semanticRanked.size());
+
+    for (std::size_t i = 0; i < exactRanked.size(); ++i) {
+        const auto &item = exactRanked[i];
+        if (item.path.isEmpty()) continue;
+        const std::string key = QDir::cleanPath(item.path).toUtf8().toStdString();
+        const double contrib = exactWeight / (safeK + static_cast<double>(i + 1));
+        auto it = byPath.find(key);
+        if (it == byPath.end()) {
+            byPath[key] = fused.size();
+            fused.push_back(RrfFusedItem{item.path, contrib, true, false, item.reason, {}});
+        } else {
+            fused[it->second].rrfScore += contrib;
+            fused[it->second].inExact = true;
+            if (fused[it->second].exactReason.isEmpty()) {
+                fused[it->second].exactReason = item.reason;
+            }
+        }
+    }
+
+    for (std::size_t i = 0; i < semanticRanked.size(); ++i) {
+        const auto &item = semanticRanked[i];
+        if (item.path.isEmpty()) continue;
+        const std::string key = QDir::cleanPath(item.path).toUtf8().toStdString();
+        const double contrib = semanticWeight / (safeK + static_cast<double>(i + 1));
+        auto it = byPath.find(key);
+        if (it == byPath.end()) {
+            byPath[key] = fused.size();
+            fused.push_back(RrfFusedItem{item.path, contrib, false, true, {}, item.snippet});
+        } else {
+            fused[it->second].rrfScore += contrib;
+            fused[it->second].inSemantic = true;
+            if (fused[it->second].semanticSnippet.isEmpty()) {
+                fused[it->second].semanticSnippet = item.snippet;
+            }
+        }
+    }
+
+    std::stable_sort(fused.begin(), fused.end(), [](const RrfFusedItem &a, const RrfFusedItem &b) {
+        if (std::fabs(a.rrfScore - b.rrfScore) > 1e-12) {
+            return a.rrfScore > b.rrfScore;
+        }
+        if (a.inExact != b.inExact) return a.inExact;
+        return a.path < b.path;
+    });
+
+    if (static_cast<int>(fused.size()) > limit) {
+        fused.resize(static_cast<std::size_t>(limit));
+    }
+    return fused;
+}
+
 ParsedVisualQuery parseVisualQuery(const QString &rawQuery)
 {
     ParsedVisualQuery pq;
@@ -1945,6 +2587,16 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
         opts.includeNoise = pq.includeNoise;
         opts.lexicalTerms = pq.lexicalTerms;
         opts.folderPrefix = folderPrefix;
+        if (pq.kindFilter.has_value() && *pq.kindFilter == PhotoKind::Photo) {
+            const float conc = engine.visualConcreteness(*qEmb);
+            if (conc < 0.015f) {
+                opts.minPhotoZScore = 5.0f;
+            } else if (conc < 0.020f) {
+                opts.minPhotoZScore = 3.35f;
+            } else {
+                opts.minPhotoZScore = 2.75f;
+            }
+        }
         visualHits = store.search(*qEmb, opts);
     }
 
