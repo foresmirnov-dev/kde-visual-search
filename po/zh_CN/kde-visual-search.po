@@ -64,3 +64,68 @@ msgstr "文档"
 msgctxt "@label"
 msgid "Image"
 msgstr "图片"
+
+#, kde-format
+msgctxt "@label"
+msgid "Video"
+msgstr "视频"
+
+#, kde-format
+msgctxt "@label"
+msgid "Audio"
+msgstr "音频"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "智能搜索"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search: “%1”"
+msgstr "智能搜索：“%1”"
+
+#, kde-format
+msgctxt "@title"
+msgid "Show all matches for “%1” in Dolphin"
+msgstr "在 Dolphin 中显示“%1”的所有匹配项"
+
+#, kde-format
+msgctxt "@info"
+msgid "Open matching files in Dolphin"
+msgstr "在 Dolphin 中打开匹配的文件"
+
+#, kde-format
+msgctxt "@info"
+msgid "Document · “%1”"
+msgstr "文档 · “%1”"
+
+#, kde-format
+msgctxt "@info"
+msgid "Speech · %1"
+msgstr "语音 · %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Matched in speech"
+msgstr "在语音中匹配"
+
+#, kde-format
+msgctxt "@info"
+msgid "Frame · %1"
+msgstr "画面 · %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Matched in video"
+msgstr "在视频中匹配"
+
+#, kde-format
+msgctxt "@action"
+msgid "Open at Timestamp"
+msgstr "从时间点打开"
+
+#, kde-format
+msgctxt "@action"
+msgid "Copy Quote"
+msgstr "复制引文"

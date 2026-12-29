@@ -64,3 +64,68 @@ msgstr "Dokument"
 msgctxt "@label"
 msgid "Image"
 msgstr "Obraz"
+
+#, kde-format
+msgctxt "@label"
+msgid "Video"
+msgstr "Wideo"
+
+#, kde-format
+msgctxt "@label"
+msgid "Audio"
+msgstr "Audio"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "Inteligentne wyszukiwanie"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search: “%1”"
+msgstr "Inteligentne wyszukiwanie: „%1”"
+
+#, kde-format
+msgctxt "@title"
+msgid "Show all matches for “%1” in Dolphin"
+msgstr "Pokaż wszystkie dopasowania dla „%1” w Dolphinie"
+
+#, kde-format
+msgctxt "@info"
+msgid "Open matching files in Dolphin"
+msgstr "Otwórz pasujące pliki w Dolphinie"
+
+#, kde-format
+msgctxt "@info"
+msgid "Document · “%1”"
+msgstr "Dokument · „%1”"
+
+#, kde-format
+msgctxt "@info"
+msgid "Speech · %1"
+msgstr "Mowa · %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Matched in speech"
+msgstr "Znaleziono w mowie"
+
+#, kde-format
+msgctxt "@info"
+msgid "Frame · %1"
+msgstr "Klatka · %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Matched in video"
+msgstr "Znaleziono w wideo"
+
+#, kde-format
+msgctxt "@action"
+msgid "Open at Timestamp"
+msgstr "Otwórz od znacznika czasu"
+
+#, kde-format
+msgctxt "@action"
+msgid "Copy Quote"
+msgstr "Kopiuj cytat"

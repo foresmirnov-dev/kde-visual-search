@@ -199,3 +199,133 @@ msgstr "排除"
 msgctxt "@action:button"
 msgid "Automatically skipped technical folders (%1)"
 msgstr "已自动跳过的技术文件夹（%1）"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "SigLIP 2 Vision/Text"
+msgstr "SigLIP 2 视觉/文本"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "TinyASR Speech"
+msgstr "TinyASR 语音"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "PP-OCR"
+msgstr "PP-OCR 文字识别"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "Document Embeddings"
+msgstr "文档语义向量"
+
+#, kde-format
+msgctxt "@info model installed status with disk size"
+msgid "Installed · %1"
+msgstr "已安装 · %1"
+
+#, kde-format
+msgctxt "@info model not installed status with approximate download size"
+msgid "Not installed · ~%1"
+msgstr "未安装 · 约 %1"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Model installer script (download-models.sh) was not found."
+msgstr "未找到模型安装脚本（download-models.sh）。"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Starting model download and SHA-256 verification…"
+msgstr "正在开始下载模型并进行 SHA-256 校验…"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Failed to start model installer: %1"
+msgstr "无法启动模型安装程序：%1"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Model download cancelled."
+msgstr "已取消模型下载。"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "All models downloaded and verified (SHA-256)."
+msgstr "所有模型已下载并通过 SHA-256 校验。"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Model download failed (exit code %1)."
+msgstr "模型下载失败（退出码 %1）。"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Cancelling download and cleaning up temporary files…"
+msgstr "正在取消下载并清理临时文件…"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Downloading %1 (%2/%3)…"
+msgstr "正在下载 %1（%2/%3）…"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Downloading %1 (%2/%3) — %4%"
+msgstr "正在下载 %1（%2/%3）— %4%"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Downloading %1 — %2%"
+msgstr "正在下载 %1 — %2%"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Verified: %1"
+msgstr "已校验：%1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Download them to enable local visual and speech search."
+msgstr "智能搜索模型尚未安装。下载后即可启用本地视觉和语音搜索。"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Download Models"
+msgstr "下载模型"
+
+#, kde-format
+msgctxt "@info"
+msgid "File Search (Baloo) + %1 semantically indexed documents (%2 chunks)"
+msgstr "文件搜索（Baloo）+ %1 个语义索引文档（%2 个片段）"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Local Models"
+msgstr "本地模型"
+
+#, kde-format
+msgctxt "@label"
+msgid "Installed Models:"
+msgstr "已安装模型："
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Cancel"
+msgstr "取消"
+
+#, kde-format
+msgctxt "@info"
+msgid "Downloads run only when clicked and verify SHA-256 checksums. The background search daemon stays 100% offline."
+msgstr "仅在点击时下载并校验 SHA-256。后台搜索服务始终保持 100% 离线。"
+
+#, kde-format
+msgctxt "@label"
+msgid "Semantic Documents:"
+msgstr "文档语义索引："
+
+#, kde-format
+msgctxt "@option:check"
+msgid "Index PDF, Markdown, TXT and DOCX by meaning locally (opt-in)"
+msgstr "在本地按语义索引 PDF、Markdown、TXT 和 DOCX（可选）"

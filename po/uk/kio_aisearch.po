@@ -94,3 +94,23 @@ msgstr "Збіг у назві файлу"
 msgctxt "@info"
 msgid "Local Smart Search service is not running."
 msgstr "Локальна служба Розумного пошуку не запущена."
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched with typo tolerance"
+msgid "Fuzzy file name match"
+msgstr "Нечіткий збіг у назві файлу"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched both exact and semantic"
+msgid "Exact + semantic match · “%1”"
+msgstr "Точний + змістовий збіг · «%1»"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched semantically"
+msgid "Matched by meaning · “%1”"
+msgstr "Знайдено за змістом · «%1»"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched semantically"
+msgid "Matched by meaning"
+msgstr "Знайдено за змістом"

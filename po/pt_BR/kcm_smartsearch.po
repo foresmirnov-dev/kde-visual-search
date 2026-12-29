@@ -199,3 +199,133 @@ msgstr "Excluir"
 msgctxt "@action:button"
 msgid "Automatically skipped technical folders (%1)"
 msgstr "Pastas técnicas ignoradas automaticamente (%1)"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "SigLIP 2 Vision/Text"
+msgstr "SigLIP 2 (Visão/Texto)"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "TinyASR Speech"
+msgstr "TinyASR (Fala)"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "PP-OCR"
+msgstr "PP-OCR"
+
+#, kde-format
+msgctxt "@label local AI model name"
+msgid "Document Embeddings"
+msgstr "Embeddings de documentos"
+
+#, kde-format
+msgctxt "@info model installed status with disk size"
+msgid "Installed · %1"
+msgstr "Instalado · %1"
+
+#, kde-format
+msgctxt "@info model not installed status with approximate download size"
+msgid "Not installed · ~%1"
+msgstr "Não instalado · ~%1"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Model installer script (download-models.sh) was not found."
+msgstr "O script de instalação de modelos (download-models.sh) não foi encontrado."
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Starting model download and SHA-256 verification…"
+msgstr "Iniciando download dos modelos e verificação SHA-256…"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Failed to start model installer: %1"
+msgstr "Falha ao iniciar o instalador de modelos: %1"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Model download cancelled."
+msgstr "Download dos modelos cancelado."
+
+#, kde-format
+msgctxt "@info:status"
+msgid "All models downloaded and verified (SHA-256)."
+msgstr "Todos os modelos foram baixados e verificados (SHA-256)."
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Model download failed (exit code %1)."
+msgstr "Falha ao baixar os modelos (código de saída %1)."
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Cancelling download and cleaning up temporary files…"
+msgstr "Cancelando download e limpando arquivos temporários…"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Downloading %1 (%2/%3)…"
+msgstr "Baixando %1 (%2/%3)…"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Downloading %1 (%2/%3) — %4%"
+msgstr "Baixando %1 (%2/%3) — %4%"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Downloading %1 — %2%"
+msgstr "Baixando %1 — %2%"
+
+#, kde-format
+msgctxt "@info:status"
+msgid "Verified: %1"
+msgstr "Verificado: %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Download them to enable local visual and speech search."
+msgstr "Os modelos da Pesquisa inteligente ainda não estão instalados. Baixe-os para ativar a pesquisa visual e de voz local."
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Download Models"
+msgstr "Baixar modelos"
+
+#, kde-format
+msgctxt "@info"
+msgid "File Search (Baloo) + %1 semantically indexed documents (%2 chunks)"
+msgstr "Pesquisa de arquivos (Baloo) + %1 documentos indexados por sentido (%2 trechos)"
+
+#, kde-format
+msgctxt "@title:group"
+msgid "Local Models"
+msgstr "Modelos locais"
+
+#, kde-format
+msgctxt "@label"
+msgid "Installed Models:"
+msgstr "Modelos instalados:"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Cancel"
+msgstr "Cancelar"
+
+#, kde-format
+msgctxt "@info"
+msgid "Downloads run only when clicked and verify SHA-256 checksums. The background search daemon stays 100% offline."
+msgstr "Os downloads só ocorrem ao clicar e verificam somas SHA-256. O serviço de pesquisa permanece 100% offline."
+
+#, kde-format
+msgctxt "@label"
+msgid "Semantic Documents:"
+msgstr "Documentos semânticos:"
+
+#, kde-format
+msgctxt "@option:check"
+msgid "Index PDF, Markdown, TXT and DOCX by meaning locally (opt-in)"
+msgstr "Indexar PDF, Markdown, TXT e DOCX por significado localmente (opcional)"

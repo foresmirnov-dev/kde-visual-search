@@ -94,3 +94,23 @@ msgstr "Dateiname stimmt überein"
 msgctxt "@info"
 msgid "Local Smart Search service is not running."
 msgstr "Der lokale Dienst für Intelligente Suche läuft nicht."
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched with typo tolerance"
+msgid "Fuzzy file name match"
+msgstr "Unscharfer Dateiname-Treffer"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched both exact and semantic"
+msgid "Exact + semantic match · “%1”"
+msgstr "Exakter + semantischer Treffer · „%1“"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched semantically"
+msgid "Matched by meaning · “%1”"
+msgstr "Nach Bedeutung gefunden · „%1“"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched semantically"
+msgid "Matched by meaning"
+msgstr "Nach Bedeutung gefunden"

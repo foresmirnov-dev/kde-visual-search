@@ -94,3 +94,23 @@ msgstr "Coincidencia en el nombre de archivo"
 msgctxt "@info"
 msgid "Local Smart Search service is not running."
 msgstr "El servicio local de Búsqueda inteligente no está en ejecución."
+
+#, kde-format
+msgctxt "@info:tooltip reason why file matched with typo tolerance"
+msgid "Fuzzy file name match"
+msgstr "Coincidencia aproximada en el nombre de archivo"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched both exact and semantic"
+msgid "Exact + semantic match · “%1”"
+msgstr "Coincidencia exacta y semántica · «%1»"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched semantically"
+msgid "Matched by meaning · “%1”"
+msgstr "Encontrado por significado · «%1»"
+
+#, kde-format
+msgctxt "@info:tooltip reason why document matched semantically"
+msgid "Matched by meaning"
+msgstr "Encontrado por significado"

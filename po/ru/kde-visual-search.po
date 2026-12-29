@@ -64,3 +64,68 @@ msgstr "Документ"
 msgctxt "@label"
 msgid "Image"
 msgstr "Изображение"
+
+#, kde-format
+msgctxt "@label"
+msgid "Video"
+msgstr "Видео"
+
+#, kde-format
+msgctxt "@label"
+msgid "Audio"
+msgstr "Аудио"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search"
+msgstr "Умный поиск"
+
+#, kde-format
+msgctxt "@title"
+msgid "Smart Search: “%1”"
+msgstr "Умный поиск: «%1»"
+
+#, kde-format
+msgctxt "@title"
+msgid "Show all matches for “%1” in Dolphin"
+msgstr "Показать все совпадения для «%1» в Dolphin"
+
+#, kde-format
+msgctxt "@info"
+msgid "Open matching files in Dolphin"
+msgstr "Открыть найденные файлы в Dolphin"
+
+#, kde-format
+msgctxt "@info"
+msgid "Document · “%1”"
+msgstr "Документ · «%1»"
+
+#, kde-format
+msgctxt "@info"
+msgid "Speech · %1"
+msgstr "Речь · %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Matched in speech"
+msgstr "Найдено в речи"
+
+#, kde-format
+msgctxt "@info"
+msgid "Frame · %1"
+msgstr "Кадр · %1"
+
+#, kde-format
+msgctxt "@info"
+msgid "Matched in video"
+msgstr "Найдено в видео"
+
+#, kde-format
+msgctxt "@action"
+msgid "Open at Timestamp"
+msgstr "Открыть с таймкода"
+
+#, kde-format
+msgctxt "@action"
+msgid "Copy Quote"
+msgstr "Копировать цитату"
