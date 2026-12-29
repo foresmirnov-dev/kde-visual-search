@@ -1731,6 +1731,10 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
                 photoFloor = std::max(photoFloor, 0.098f);
                 effectiveGap = std::min(effectiveGap, 0.022f);
                 break;
+            case PhotoKind::Infographic:
+                photoFloor = std::max(photoFloor, 0.095f);
+                effectiveGap = std::min(effectiveGap, 0.022f);
+                break;
             case PhotoKind::Screenshot:
                 photoFloor = std::max(photoFloor, 0.095f);
                 effectiveGap = std::min(effectiveGap, 0.024f);
@@ -1797,18 +1801,23 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             }
         }
 
-        // Per-query statistical Z-score filter for Photos (0 ms overhead, computed in the same pass):
-        // Abstract non-visual words ("концентрацию", "договор", "регламент", "приказ", "compliance") produce
-        // a shifted flat background distribution, whereas genuine visual hits stand out cleanly above mean + z * effStd.
+        // Per-query statistical Z-score filter for Photos, Graphics (Infographic), and Screenshots
+        // (0 ms overhead, computed in the same pass): abstract non-visual words ("концентрацию",
+        // "дедлайн", "законодательство", "НПА", "compliance") produce a shifted flat background
+        // distribution, whereas genuine visual hits stand out cleanly above mean + z * effStd.
         float statMinFloor = photoFloor;
-        if (calibrate && scannedCount >= 30 && hasKind && *opts.kindFilter == PhotoKind::Photo) {
+        const bool applyZScore = calibrate && scannedCount >= 30 && hasKind
+            && (*opts.kindFilter == PhotoKind::Photo
+                || *opts.kindFilter == PhotoKind::Infographic
+                || *opts.kindFilter == PhotoKind::Screenshot);
+        if (applyZScore) {
             const double mean = scoreSum / static_cast<double>(scannedCount);
             const double var = std::max(0.0, scoreSumSq / static_cast<double>(scannedCount) - mean * mean);
             const double sd = std::sqrt(var);
             // Clamp effective std so narrow abstract queries cannot inflate Z-scores and rich multi-hit
             // visual collections ("храм", "сварщик") are not penalized for a heavy right tail.
             const double effStd = std::clamp(sd, 0.0180, 0.0200);
-            const double zFloor = mean + static_cast<double>(opts.minPhotoZScore) * effStd;
+            const double zFloor = mean + static_cast<double>(opts.minZScore) * effStd;
             statMinFloor = std::max(statMinFloor, static_cast<float>(zFloor));
         }
 
@@ -2587,14 +2596,71 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
         opts.includeNoise = pq.includeNoise;
         opts.lexicalTerms = pq.lexicalTerms;
         opts.folderPrefix = folderPrefix;
-        if (pq.kindFilter.has_value() && *pq.kindFilter == PhotoKind::Photo) {
-            const float conc = engine.visualConcreteness(*qEmb);
-            if (conc < 0.015f) {
-                opts.minPhotoZScore = 5.0f;
-            } else if (conc < 0.020f) {
-                opts.minPhotoZScore = 3.35f;
+        if (pq.kindFilter.has_value()
+            && (*pq.kindFilter == PhotoKind::Photo
+                || *pq.kindFilter == PhotoKind::Infographic
+                || *pq.kindFilter == PhotoKind::Screenshot)) {
+            // Measure visual concreteness on the normalized "a photo of ..." query representation
+            // consistently across Photos, Graphics (Infographic), and Screenshots.
+            float conc = 1.0f;
+            if (*pq.kindFilter == PhotoKind::Photo) {
+                conc = engine.visualConcreteness(*qEmb);
             } else {
-                opts.minPhotoZScore = 2.75f;
+                const QString photoWrapped = QStringLiteral("a photo of ") + pq.positiveText;
+                if (const auto wrappedEmb = engine.encodeText(photoWrapped)) {
+                    conc = engine.visualConcreteness(*wrappedEmb);
+                }
+            }
+
+            // Mixed-script / multi-word technical queries (e.g. "сварка TIG", "схема эвакуации"):
+            // a technical acronym or qualifier can pull the joint phrase's concreteness down even
+            // when a constituent word is strongly visual ("сварка"). Evaluate up to 4 content tokens.
+            if (conc < 0.026f) {
+                const QStringList words = pq.positiveText.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                if (words.size() >= 2) {
+                    int checked = 0;
+                    for (const QString &w : words) {
+                        if (checked >= 4) break;
+                        QString clean;
+                        for (const QChar ch : w) {
+                            if (ch.isLetterOrNumber()) clean.append(ch);
+                        }
+                        if (clean.size() < 3) continue;
+                        ++checked;
+                        if (const auto tokEmb = engine.encodeText(QStringLiteral("a photo of ") + clean)) {
+                            const float tokConc = engine.visualConcreteness(*tokEmb);
+                            if (tokConc > conc) {
+                                conc = tokConc;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (*pq.kindFilter == PhotoKind::Photo) {
+                if (conc < 0.012f) {
+                    opts.minZScore = 5.0f;
+                } else if (conc < 0.026f) {
+                    opts.minZScore = 4.0f;
+                } else {
+                    opts.minZScore = 2.75f;
+                }
+            } else if (*pq.kindFilter == PhotoKind::Infographic) {
+                if (conc < 0.012f) {
+                    opts.minZScore = 4.5f;
+                } else if (conc < 0.026f) {
+                    opts.minZScore = 3.5f;
+                } else {
+                    opts.minZScore = 2.85f;
+                }
+            } else if (*pq.kindFilter == PhotoKind::Screenshot) {
+                if (conc < 0.012f) {
+                    opts.minZScore = 3.5f;
+                } else if (conc < 0.026f) {
+                    opts.minZScore = 2.85f;
+                } else {
+                    opts.minZScore = 2.35f;
+                }
             }
         }
         visualHits = store.search(*qEmb, opts);

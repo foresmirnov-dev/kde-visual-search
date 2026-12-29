@@ -329,3 +329,23 @@ msgstr "Documents sémantiques :"
 msgctxt "@option:check"
 msgid "Index PDF, Markdown, TXT and DOCX by meaning locally (opt-in)"
 msgstr "Indexer localement PDF, Markdown, TXT et DOCX par sens (optionnel)"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Open Local AI & Models settings to download them."
+msgstr "Les modèles de Recherche intelligente ne sont pas encore installés. Ouvrez les paramètres « IA locale et modèles » pour les télécharger."
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Open Local AI Settings…"
+msgstr "Ouvrir les paramètres d'IA locale…"
+
+#, kde-format
+msgctxt "@label"
+msgid "Local Models:"
+msgstr "Modèles locaux :"
+
+#, kde-format
+msgctxt "@info"
+msgid "Local models are managed in Local AI & Models settings."
+msgstr "Les modèles locaux sont gérés dans les paramètres « IA locale et modèles »."

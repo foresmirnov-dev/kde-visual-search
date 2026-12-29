@@ -74,10 +74,15 @@ private Q_SLOTS:
                                          const QVariantMap &changedProperties,
                                          const QStringList &invalidatedProperties);
     void onWatchedDirectoryChanged(const QString &path);
+    void onLocalAiConfigChanged(const QString &path);
 
 private:
     void setupBatteryAndPowerProfileMonitor();
+    void setupLocalAiConfigMonitor();
+    void reloadLocalAiConfig();
     void updateWatchedDirectories(const QStringList &dirs);
+    bool isBatteryPaused() const;
+    bool isPowerSaverPaused() const;
     bool isPaused() const;
     void indexingLoop(ScanSettings settings);
 
@@ -87,11 +92,14 @@ private:
     QTimer m_idleTimer;
     QTimer m_watchDebounceTimer;
     KDirWatch m_dirWatch;
+    KDirWatch m_configWatch;
 
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_indexing{false};
     std::atomic<bool> m_pendingRestart{false};
     std::atomic<bool> m_userPaused{false};
+    std::atomic<bool> m_pauseOnBattery{true};
+    std::atomic<bool> m_pauseOnPowerSaver{true};
     std::atomic<bool> m_onBattery{false};
     std::atomic<bool> m_powerSaver{false};
     std::atomic<bool> m_powerOverride{false};

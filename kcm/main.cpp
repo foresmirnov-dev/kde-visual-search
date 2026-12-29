@@ -9,6 +9,7 @@
 #include <KIO/CommandLauncherJob>
 #include <KLocalizedString>
 #include <KPluginFactory>
+#include <KPluginMetaData>
 #include <KQuickConfigModule>
 
 #include <QDBusConnection>
@@ -17,6 +18,7 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -55,6 +57,7 @@ class KCMSmartSearch : public KQuickConfigModule
     Q_PROPERTY(bool docSemanticEnabled READ docSemanticEnabled WRITE setDocSemanticEnabled NOTIFY docConfigChanged)
 
     // Local model status & in-KCM downloader properties
+    Q_PROPERTY(bool localAiKcmInstalled READ localAiKcmInstalled CONSTANT)
     Q_PROPERTY(QVariantList modelEntries READ modelEntries NOTIFY modelsChanged)
     Q_PROPERTY(bool hasMissingDownloadableModels READ hasMissingDownloadableModels NOTIFY modelsChanged)
     Q_PROPERTY(bool downloadingModels READ downloadingModels NOTIFY downloadChanged)
@@ -71,6 +74,7 @@ public:
             KLocalizedString::addDomainLocaleDir(QByteArrayLiteral("kcm_smartsearch"), userLocaleDir);
         }
         setButtons(KQuickConfigModule::NoAdditionalButton);
+        m_localAiKcmInstalled = detectLocalAiKcmInstalled();
         loadOcrConfig();
         loadDocSemanticConfig();
         refreshModels();
@@ -111,6 +115,7 @@ public:
     bool ocrEnabled() const { return m_ocrEnabled; }
     bool docSemanticEnabled() const { return m_docSemanticEnabled; }
 
+    bool localAiKcmInstalled() const { return m_localAiKcmInstalled; }
     QVariantList modelEntries() const { return m_modelEntries; }
     bool hasMissingDownloadableModels() const { return m_hasMissingDownloadableModels; }
     bool downloadingModels() const { return m_downloadingModels; }
@@ -475,6 +480,19 @@ public:
         job->start();
     }
 
+    Q_INVOKABLE void openLocalAiSettings()
+    {
+        const QString kcmshell = QStandardPaths::findExecutable(QStringLiteral("kcmshell6"));
+        if (!kcmshell.isEmpty()) {
+            auto *job = new KIO::CommandLauncherJob(kcmshell, {QStringLiteral("kcm_local_ai")});
+            job->start();
+            return;
+        }
+        auto *job = new KIO::CommandLauncherJob(QStringLiteral("systemsettings"), {QStringLiteral("kcm_local_ai")});
+        job->setDesktopName(QStringLiteral("systemsettings"));
+        job->start();
+    }
+
 Q_SIGNALS:
     void statusChanged();
     void advisorChanged();
@@ -538,6 +556,27 @@ private:
         }
     }
 
+    static bool detectLocalAiKcmInstalled()
+    {
+        const KPluginMetaData meta = KPluginMetaData::findPluginById(
+            QStringLiteral("plasma/kcms/systemsettings"), QStringLiteral("kcm_local_ai"));
+        if (meta.isValid()) {
+            return true;
+        }
+        const QStringList candidates = {
+            QDir::homePath() + QStringLiteral("/.local/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_local_ai.so"),
+            QDir::homePath() + QStringLiteral("/.local/lib64/qt6/plugins/plasma/kcms/systemsettings/kcm_local_ai.so"),
+            QStringLiteral("/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_local_ai.so"),
+            QStringLiteral("/usr/lib64/qt6/plugins/plasma/kcms/systemsettings/kcm_local_ai.so"),
+        };
+        for (const QString &p : candidates) {
+            if (QFileInfo::exists(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void loadOcrConfig()
     {
         const QString cfgPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
@@ -575,6 +614,7 @@ private:
     int m_skippedDirsTotal = 0;
     bool m_ocrEnabled = true;
     bool m_docSemanticEnabled = false;
+    bool m_localAiKcmInstalled = false;
 
     QVariantList m_modelEntries;
     bool m_hasMissingDownloadableModels = false;

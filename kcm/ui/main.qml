@@ -78,13 +78,23 @@ KCM.SimpleKCM {
             Layout.fillWidth: true
             visible: kcm.modelsMissing
             type: Kirigami.MessageType.Warning
-            text: i18nc("@info", "Smart Search models are not installed yet. Download them to enable local visual and speech search.")
+            text: kcm.localAiKcmInstalled
+                ? i18nc("@info", "Smart Search models are not installed yet. Open Local AI & Models settings to download them.")
+                : i18nc("@info", "Smart Search models are not installed yet. Download them to enable local visual and speech search.")
             actions: [
                 Kirigami.Action {
-                    icon.name: "download"
-                    text: i18nc("@action:button", "Download Models")
-                    enabled: !kcm.downloadingModels
-                    onTriggered: kcm.startModelDownload("--all")
+                    icon.name: kcm.localAiKcmInstalled ? "configure" : "download"
+                    text: kcm.localAiKcmInstalled
+                        ? i18nc("@action:button", "Open Local AI Settings…")
+                        : i18nc("@action:button", "Download Models")
+                    enabled: kcm.localAiKcmInstalled || !kcm.downloadingModels
+                    onTriggered: {
+                        if (kcm.localAiKcmInstalled) {
+                            kcm.openLocalAiSettings();
+                        } else {
+                            kcm.startModelDownload("--all");
+                        }
+                    }
                 }
             ]
         }
@@ -162,6 +172,27 @@ KCM.SimpleKCM {
 
             ColumnLayout {
                 Layout.fillWidth: true
+                visible: kcm.localAiKcmInstalled
+                Kirigami.FormData.label: i18nc("@label", "Local Models:")
+                spacing: Kirigami.Units.smallSpacing
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: i18nc("@info", "Local models are managed in Local AI & Models settings.")
+                    wrapMode: Text.WordWrap
+                    opacity: 0.82
+                }
+
+                QQC2.Button {
+                    icon.name: "configure"
+                    text: i18nc("@action:button", "Open Local AI Settings…")
+                    onClicked: kcm.openLocalAiSettings()
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: !kcm.localAiKcmInstalled
                 Kirigami.FormData.label: i18nc("@label", "Installed Models:")
                 spacing: Kirigami.Units.smallSpacing
 

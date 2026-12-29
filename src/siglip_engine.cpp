@@ -623,7 +623,7 @@ float SiglipEngine::visualConcreteness(const Embedding &queryEmb) noexcept
             const bool okAbs = buildAvg(
                 {
                     "a photo of abstract legal regulation, bureaucratic rule, compliance, obligation, methodology, decree or qualification",
-                    "a photo of non-visual administrative concept, legal liability, concentration level, duration, frequency, authorization or probability",
+                    "a photo of non-visual administrative concept, legal liability, deadline, statute, duration, frequency, authorization or probability",
                 },
                 m_absAnchor);
             if (!okVis || !okAbs) {

@@ -7,6 +7,7 @@
 #include "folder_advisor.h"
 #include "siglip_engine.h"
 #include "text_embedder.h"
+#include "video_rotation.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -15,6 +16,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSettings>
+#include <QStandardPaths>
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +38,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
 #include <libswresample/swresample.h>
@@ -74,6 +78,49 @@ struct DecodedVideoFrame {
     int timestampSec = 0;
     std::vector<uint8_t> rgb224; // 224 * 224 * 3 bytes
 };
+
+int readStreamRotationCw(const AVStream *stream)
+{
+    if (!stream) return 0;
+    const uint8_t *sdData = nullptr;
+    std::size_t sdSize = 0;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 29, 100)
+    if (stream->codecpar && stream->codecpar->coded_side_data && stream->codecpar->nb_coded_side_data > 0) {
+        if (const AVPacketSideData *sd = av_packet_side_data_get(
+                stream->codecpar->coded_side_data,
+                stream->codecpar->nb_coded_side_data,
+                AV_PKT_DATA_DISPLAYMATRIX)) {
+            sdData = sd->data;
+            sdSize = sd->size;
+        }
+    }
+#else
+    int legacySize = 0;
+    sdData = av_stream_get_side_data(const_cast<AVStream *>(stream), AV_PKT_DATA_DISPLAYMATRIX, &legacySize);
+    if (legacySize > 0) {
+        sdSize = static_cast<std::size_t>(legacySize);
+    }
+#endif
+    if (sdData && sdSize >= 9 * sizeof(int32_t)) {
+        int32_t matrix[9]{};
+        std::memcpy(matrix, sdData, sizeof(matrix));
+        return normalizeRotationCwDegrees(av_display_rotation_get(matrix));
+    }
+    return 0;
+}
+
+int readFrameRotationCw(const AVFrame *f)
+{
+    if (!f) return 0;
+    if (const AVFrameSideData *fsd = av_frame_get_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX)) {
+        if (fsd->data && fsd->size >= 9 * sizeof(int32_t)) {
+            int32_t matrix[9]{};
+            std::memcpy(matrix, fsd->data, sizeof(matrix));
+            return normalizeRotationCwDegrees(av_display_rotation_get(matrix));
+        }
+    }
+    return 0;
+}
 
 double meanBrightness(const uint8_t *rgb, std::size_t nBytes)
 {
@@ -165,12 +212,17 @@ bool extractVideoKeyframes(const QString &path,
         return false;
     }
 
+    const int streamRotationCw = readStreamRotationCw(stream);
+
     outWidth = codecCtx->width;
     outHeight = codecCtx->height;
     if (outWidth <= 0 || outHeight <= 0 || outWidth > 16384 || outHeight > 16384) {
         errorOut = "Invalid video dimensions";
         cleanup();
         return false;
+    }
+    if (streamRotationCw == 90 || streamRotationCw == 270) {
+        std::swap(outWidth, outHeight);
     }
 
     double durationSec = 0.0;
@@ -211,6 +263,10 @@ bool extractVideoKeyframes(const QString &path,
         uint8_t *dstPlanes[4] = {rgbOut.data(), nullptr, nullptr, nullptr};
         int dstLinesize[4] = {kSize * 3, 0, 0, 0};
         sws_scale(swsCtx, f->data, f->linesize, 0, f->height, dstPlanes, dstLinesize);
+        const int rotCw = (streamRotationCw != 0) ? streamRotationCw : readFrameRotationCw(f);
+        if (rotCw != 0) {
+            rotateRgb224InPlace(rgbOut, rotCw);
+        }
         return true;
     };
 
@@ -686,6 +742,25 @@ int main(int argc, char **argv)
 
     const int minSidePx = 128;
     SiglipEngine engine;
+    {
+        const QString localAiPath = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+            + QStringLiteral("/kde-local-airc");
+        if (QFileInfo::exists(localAiPath)) {
+            QSettings st(localAiPath, QSettings::IniFormat);
+            SiglipConfig sc = engine.config();
+            const QString prefDev = st.value(QStringLiteral("Inference/PreferredDevice"), QStringLiteral("auto"))
+                                        .toString().trimmed().toLower();
+            const QString prefBackend = st.value(QStringLiteral("Inference/PreferredBackend"), QStringLiteral("auto"))
+                                            .toString().trimmed().toLower();
+            if (!prefDev.isEmpty()) {
+                sc.devicePreference = KdeInference::parseDeviceKind(prefDev.toStdString());
+            }
+            if (!prefBackend.isEmpty()) {
+                sc.backendPreference = prefBackend.toStdString();
+            }
+            engine.setConfig(sc);
+        }
+    }
     TextEmbedder docEmbedder;
 #if defined(HAVE_FFMPEG) && defined(HAVE_TINYASR)
     TinyAsrRuntime asrRuntime;

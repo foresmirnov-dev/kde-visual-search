@@ -112,8 +112,9 @@ struct SearchOptions {
     QString excludePath;
     /// Collapse near-duplicate copies/resized variants (cosine >= 0.985) so burst shots don't flood top hits.
     bool collapseNearDuplicates = true;
-    /// Per-query statistical Z-score cutoff for Photos (`score >= mean + minPhotoZScore * effStd`).
-    float minPhotoZScore = 2.75f;
+    /// Per-query statistical Z-score cutoff for Photos, Graphics (Infographic), and Screenshots
+    /// (`score >= mean + minZScore * effStd`).
+    float minZScore = 2.75f;
 };
 
 struct ParsedVisualQuery {

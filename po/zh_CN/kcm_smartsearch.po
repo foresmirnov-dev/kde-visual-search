@@ -329,3 +329,23 @@ msgstr "文档语义索引："
 msgctxt "@option:check"
 msgid "Index PDF, Markdown, TXT and DOCX by meaning locally (opt-in)"
 msgstr "在本地按语义索引 PDF、Markdown、TXT 和 DOCX（可选）"
+
+#, kde-format
+msgctxt "@info"
+msgid "Smart Search models are not installed yet. Open Local AI & Models settings to download them."
+msgstr "智能搜索模型尚未安装。请打开“本地 AI 与模型”设置进行下载。"
+
+#, kde-format
+msgctxt "@action:button"
+msgid "Open Local AI Settings…"
+msgstr "打开本地 AI 设置…"
+
+#, kde-format
+msgctxt "@label"
+msgid "Local Models:"
+msgstr "本地模型："
+
+#, kde-format
+msgctxt "@info"
+msgid "Local models are managed in Local AI & Models settings."
+msgstr "本地模型在“本地 AI 与模型”设置中统一管理。"

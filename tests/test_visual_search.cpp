@@ -12,6 +12,7 @@
 #include "siglip_engine.h"
 #include "text_embedder.h"
 #include "vector_store.h"
+#include "video_rotation.h"
 
 #include <KLocalizedString>
 
@@ -719,7 +720,85 @@ int main(int argc, char **argv)
         const auto peakHits = zStore.search(qVec, zOpts);
         require(peakHits.size() == 1 && peakHits[0].meta.path == peakPath,
                 "Statistical Z-score filter must keep genuine sharp visual peak");
-        std::cout << "[7g] Statistical Z-score background filter (flat noise rejected, sharp visual peak kept) passed\n";
+
+        // Verify Z-score anti-noise ALSO protects Graphics (Infographic) and Screenshots!
+        for (const PhotoKind k : {PhotoKind::Infographic, PhotoKind::Screenshot}) {
+            for (int i = 0; i < 40; ++i) {
+                const float c = 0.085f + 0.030f * (static_cast<float>(i) / 39.0f);
+                const QString p = tmp.filePath(QStringLiteral("flat_%1_%2.png").arg(static_cast<int>(k)).arg(i));
+                require(zStore.upsertFloat(
+                            PhotoMeta{p, 300 + i, 1024, 640, 480, k, QStringLiteral("zk_%1_%2").arg(static_cast<int>(k)).arg(i)},
+                            makeCosVec(c, static_cast<std::size_t>(1 + (i % 700))),
+                            "siglip2-base-patch16-224"),
+                        "zStore kind bg upsert failed");
+            }
+            SearchOptions kOpts;
+            kOpts.kindFilter = k;
+            kOpts.floorScore = 0.095f;
+            kOpts.minZScore = (k == PhotoKind::Infographic) ? 2.85f : 2.35f;
+            kOpts.limit = 20;
+            const auto kFlat = zStore.search(qVec, kOpts);
+            require(kFlat.empty(),
+                    std::string("Z-score filter must reject flat noise for ") + photoKindName(k));
+
+            const QString kPeak = tmp.filePath(QStringLiteral("peak_%1.png").arg(static_cast<int>(k)));
+            require(zStore.upsertFloat(
+                        PhotoMeta{kPeak, 400, 2048, 640, 480, k, QStringLiteral("zkpeak_%1").arg(static_cast<int>(k))},
+                        makeCosVec(0.22f, 751),
+                        "siglip2-base-patch16-224"),
+                    "zStore kind peak upsert failed");
+            const auto kHits = zStore.search(qVec, kOpts);
+            require(kHits.size() == 1 && kHits[0].meta.path == kPeak,
+                    std::string("Z-score filter must keep sharp visual peak for ") + photoKindName(k));
+        }
+        std::cout << "[7g] Statistical Z-score background filter (Photos, Graphics & Screenshots) passed\n";
+    }
+
+    // [7h] Video AV_PKT_DATA_DISPLAYMATRIX rotation parsing & QTransform pixel orientation (model-free)
+    {
+        constexpr int32_t kFp1 = 1 << 16;
+        // Identity (0 deg): [1, 0, 0; 0, 1, 0; 0, 0, 1]
+        const int32_t mat0[9] = {kFp1, 0, 0, 0, kFp1, 0, 0, 0, 1 << 30};
+        // 90 deg CW (smartphone vertical video -> av_display_rotation_get returns -90 deg CCW)
+        const int32_t mat90Cw[9] = {0, kFp1, 0, -kFp1, 0, 0, 0, 0, 1 << 30};
+        // 180 deg
+        const int32_t mat180[9] = {-kFp1, 0, 0, 0, -kFp1, 0, 0, 0, 1 << 30};
+        // 270 deg CW (= 90 deg CCW -> av_display_rotation_get returns +90 deg CCW)
+        const int32_t mat270Cw[9] = {0, -kFp1, 0, kFp1, 0, 0, 0, 0, 1 << 30};
+        // Singular zero matrix must not produce NaN crash
+        const int32_t matZero[9] = {};
+
+        require(normalizeRotationCwDegrees(displayMatrixCcwDegrees(mat0)) == 0, "mat0 must map to 0 deg CW");
+        require(normalizeRotationCwDegrees(displayMatrixCcwDegrees(mat90Cw)) == 90, "mat90Cw must map to 90 deg CW");
+        require(normalizeRotationCwDegrees(displayMatrixCcwDegrees(mat180)) == 180, "mat180 must map to 180 deg CW");
+        require(normalizeRotationCwDegrees(displayMatrixCcwDegrees(mat270Cw)) == 270, "mat270Cw must map to 270 deg CW");
+        require(normalizeRotationCwDegrees(displayMatrixCcwDegrees(matZero)) == 0, "singular matrix must fall back to 0");
+
+        // Paint a 224x224 RGB24 frame with a red stripe along the LEFT edge (x < 20):
+        // after 90 deg CW rotation (smartphone held vertically), the red stripe MUST move to the TOP edge (y < 20)!
+        std::vector<uint8_t> rgb(224 * 224 * 3, 0);
+        for (int y = 0; y < 224; ++y) {
+            for (int x = 0; x < 20; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * 224 + static_cast<std::size_t>(x)) * 3;
+                rgb[off + 0] = 255; // R
+                rgb[off + 1] = 0;
+                rgb[off + 2] = 0;
+            }
+        }
+        rotateRgb224InPlace(rgb, 90);
+        // Top-middle pixel (x=112, y=5) must now be red; left-middle pixel (x=5, y=112) must now be black.
+        const std::size_t topMid = (5ULL * 224 + 112) * 3;
+        const std::size_t leftMid = (112ULL * 224 + 5) * 3;
+        require(rgb[topMid + 0] == 255 && rgb[topMid + 1] == 0 && rgb[topMid + 2] == 0,
+                "90 deg CW rotation failed to move left edge to top edge");
+        require(rgb[leftMid + 0] == 0 && rgb[leftMid + 1] == 0 && rgb[leftMid + 2] == 0,
+                "90 deg CW rotation left stale pixels on left edge");
+
+        // Rotating 270 deg CW back restores the red stripe to the left edge.
+        rotateRgb224InPlace(rgb, 270);
+        require(rgb[leftMid + 0] == 255 && rgb[topMid + 0] == 0,
+                "270 deg CW inverse rotation failed to restore original orientation");
+        std::cout << "[7h] Video DISPLAYMATRIX rotation parsing & 224x224 QTransform orientation passed\n";
     }
 
     // =========================================================================
@@ -925,7 +1004,30 @@ int main(int argc, char **argv)
             const QByteArray vLine = vwp.readAllStandardOutput().trimmed();
             require(vLine.contains("\"ok\":true") && vLine.contains("\"frames\":["),
                     "Worker failed video keyframe extraction: " + vLine.toStdString());
-            std::cout << "[15] Video keyframe extraction via isolated worker (FFmpeg + SigLIP2) passed\n";
+
+            // Also verify vertical smartphone video with AV_PKT_DATA_DISPLAYMATRIX (-90 CCW = 90 CW)
+            // reports portrait display dimensions (w=240, h=320) instead of raw coded 320x240!
+            const QString rotVid = tmp.filePath(QStringLiteral("sample_clip_rot90.mp4"));
+            QProcess ffRot;
+            ffRot.start(QStringLiteral("ffmpeg"),
+                        {QStringLiteral("-y"), QStringLiteral("-v"), QStringLiteral("error"),
+                         QStringLiteral("-display_rotation"), QStringLiteral("-90"),
+                         QStringLiteral("-i"), testVid,
+                         QStringLiteral("-c"), QStringLiteral("copy"), rotVid});
+            if (ffRot.waitForFinished(15000) && ffRot.exitCode() == 0 && QFileInfo::exists(rotVid)) {
+                QProcess rwp;
+                rwp.setProcessChannelMode(QProcess::SeparateChannels);
+                rwp.start(workerBin, QStringList{});
+                require(rwp.waitForStarted(5000), "Failed starting worker for rotated video test");
+                rwp.write(QStringLiteral("{\"path\":\"%1\",\"media\":\"video\"}\n{\"cmd\":\"quit\"}\n").arg(rotVid).toUtf8());
+                rwp.closeWriteChannel();
+                require(rwp.waitForFinished(30000), "Worker did not finish rotated video extraction");
+                const QByteArray rLine = rwp.readAllStandardOutput().trimmed();
+                require(rLine.contains("\"ok\":true") && rLine.contains("\"w\":240") && rLine.contains("\"h\":320"),
+                        "Worker failed to apply DISPLAYMATRIX portrait orientation (expected w=240,h=320): "
+                            + rLine.toStdString());
+            }
+            std::cout << "[15] Video keyframe extraction + DISPLAYMATRIX portrait rotation via isolated worker passed\n";
         } else {
             std::cout << "[15] [SKIP] ffmpeg CLI not available to synthesize test mp4 clip\n";
         }
