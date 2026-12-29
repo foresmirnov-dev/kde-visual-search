@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+[Unit]
+Description=KDE Smart Visual & Media Search Daemon (SigLIP2 + TinyASR + libkde-inference)
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.kde.KdeVisualSearch1
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/kde-visual-searchd
+Restart=on-failure
+RestartSec=3
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=2600M
+MemoryMax=3800M
+OOMScoreAdjust=500
+NoNewPrivileges=true
+PrivateNetwork=true
+
+[Install]
+WantedBy=graphical-session.target

@@ -432,6 +432,16 @@ void VectorStore::close()
     m_skippedVideos.clear();
 }
 
+bool isAudioMediaPath(const QString &path)
+{
+    const QString ext = QFileInfo(path).suffix().toLower();
+    return ext == QLatin1String("ogg") || ext == QLatin1String("opus")
+        || ext == QLatin1String("m4a") || ext == QLatin1String("mp3")
+        || ext == QLatin1String("wav") || ext == QLatin1String("flac")
+        || ext == QLatin1String("aac") || ext == QLatin1String("amr")
+        || ext == QLatin1String("wma");
+}
+
 void VectorStore::rebuildKindCountsLocked()
 {
     m_kindCounts.fill(0);
@@ -440,7 +450,17 @@ void VectorStore::rebuildKindCountsLocked()
             ++m_kindCounts[k];
         }
     }
-    m_kindCounts[kindSlot(PhotoKind::Video)] = m_videos.size();
+    std::size_t vidCnt = 0;
+    std::size_t audCnt = 0;
+    for (const auto &v : m_videos) {
+        if (v.kind == PhotoKind::Audio) {
+            ++audCnt;
+        } else {
+            ++vidCnt;
+        }
+    }
+    m_kindCounts[kindSlot(PhotoKind::Video)] = vidCnt;
+    m_kindCounts[kindSlot(PhotoKind::Audio)] = audCnt;
 }
 
 bool VectorStore::loadCacheLocked()
@@ -550,7 +570,7 @@ bool VectorStore::loadCacheLocked()
                 vm.durationSec = sqlite3_column_int(vStmt, 3);
                 vm.width = sqlite3_column_int(vStmt, 4);
                 vm.height = sqlite3_column_int(vStmt, 5);
-                vm.kind = PhotoKind::Video;
+                vm.kind = isAudioMediaPath(vm.path) ? PhotoKind::Audio : PhotoKind::Video;
                 if (const auto *hTxt = reinterpret_cast<const char *>(sqlite3_column_text(vStmt, 6))) {
                     vm.hash = QString::fromUtf8(hTxt);
                 }
@@ -779,7 +799,7 @@ bool VectorStore::upsertVideo(const PhotoMeta &meta,
 
     PhotoMeta normMeta = meta;
     normMeta.path = QDir::cleanPath(meta.path);
-    normMeta.kind = PhotoKind::Video;
+    normMeta.kind = isAudioMediaPath(normMeta.path) ? PhotoKind::Audio : PhotoKind::Video;
     const QByteArray utf8Path = normMeta.path.toUtf8();
     const QByteArray utf8Hash = normMeta.hash.toUtf8();
 
@@ -911,7 +931,7 @@ bool VectorStore::upsertVideo(const PhotoMeta &meta,
         vIdx = static_cast<uint32_t>(m_videos.size());
         m_videoPathToIdx[key] = vIdx;
         m_videos.push_back(normMeta);
-        m_kindCounts[kindSlot(PhotoKind::Video)] = m_videos.size();
+        rebuildKindCountsLocked();
     }
 
     for (const VideoKeyframe &kf : frames) {
@@ -1400,25 +1420,26 @@ bool VectorStore::hasNonNoiseInDir(const QString &dirPath) const
 
 std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
                                                       const QString &folderPrefix,
-                                                      int limit) const
+                                                      int limit,
+                                                      std::optional<PhotoKind> kindFilter) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_db || limit <= 0 || m_videos.empty()) return {};
 
-    // Build safe FTS5 prefix query from alphanumeric tokens (handles Russian/Unicode cleanly without FTS syntax errors).
+    // Build safe FTS5 prefix query from alphanumeric tokens (bounded to 16 tokens against FTS DoS).
     QStringList ftsTokens;
     QString cur;
     for (const QChar ch : query) {
         if (ch.isLetterOrNumber()) {
             cur.append(ch);
         } else {
-            if (cur.size() >= 2) {
+            if (cur.size() >= 2 && ftsTokens.size() < 16) {
                 ftsTokens.push_back(QStringLiteral("\"%1\"*").arg(cur));
             }
             cur.clear();
         }
     }
-    if (cur.size() >= 2) {
+    if (cur.size() >= 2 && ftsTokens.size() < 16) {
         ftsTokens.push_back(QStringLiteral("\"%1\"*").arg(cur));
     }
     if (ftsTokens.isEmpty()) return {};
@@ -1460,6 +1481,7 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
         auto vit = m_videoPathToIdx.find(key);
         if (vit == m_videoPathToIdx.end()) continue;
         const PhotoMeta &vm = m_videos[vit->second];
+        if (kindFilter.has_value() && vm.kind != *kindFilter) continue;
         if (!normFolder.isEmpty() && !vm.path.startsWith(normFolder)) continue;
 
         // Collapse duplicate copies of the same video (same hash or same stem + close duration).
@@ -1513,7 +1535,8 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
         bool preBoosted = false;
     };
 
-    const bool searchPhotos = !opts.kindFilter.has_value() || (*opts.kindFilter != PhotoKind::Video);
+    const bool searchPhotos = !opts.kindFilter.has_value()
+        || (*opts.kindFilter != PhotoKind::Video && *opts.kindFilter != PhotoKind::Audio);
     const bool searchVideos = !opts.kindFilter.has_value() || (*opts.kindFilter == PhotoKind::Video);
 
     // Calibrated category floors & adaptive gaps for normal semantic searches (floor in [0.075, 0.35)).
@@ -1745,10 +1768,11 @@ std::vector<PhotoMeta> VectorStore::recentPhotos(int limit,
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (kindFilter.has_value() && *kindFilter == PhotoKind::Video) {
+    if (kindFilter.has_value() && (*kindFilter == PhotoKind::Video || *kindFilter == PhotoKind::Audio)) {
         std::vector<std::size_t> indices;
         indices.reserve(m_videos.size());
         for (std::size_t i = 0; i < m_videos.size(); ++i) {
+            if (m_videos[i].kind != *kindFilter) continue;
             if (!normFolder.isEmpty() && !m_videos[i].path.startsWith(normFolder)) continue;
             indices.push_back(i);
         }
@@ -1873,6 +1897,11 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
         return {};
     }
 
+    // Audio mode searches strictly spoken transcripts in indexed audio/voice files (sub-millisecond FTS5, 0 SigLIP2 needed!).
+    if (pq.kindFilter.has_value() && *pq.kindFilter == PhotoKind::Audio) {
+        return store.searchVideoSpeech(pq.positiveText, folderPrefix, clampedLimit, PhotoKind::Audio);
+    }
+
     std::vector<SearchHit> visualHits;
     if (!isLikelyNonVisualQuery(pq.positiveText)) {
         std::string err;
@@ -1919,10 +1948,10 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
         visualHits = store.search(*qEmb, opts);
     }
 
-    // Hybrid Video Search: fuse TinyASR spoken-word FTS5 matches (exact timestamp + quote!)
+    // Hybrid Video/Audio Speech Search: fuse TinyASR spoken-word FTS5 matches (exact timestamp + quote!)
     // with SigLIP2 visual keyframe matches whenever searching Videos or All!
     if (!pq.kindFilter.has_value() || *pq.kindFilter == PhotoKind::Video) {
-        auto speechHits = store.searchVideoSpeech(pq.positiveText, folderPrefix, clampedLimit);
+        auto speechHits = store.searchVideoSpeech(pq.positiveText, folderPrefix, clampedLimit, pq.kindFilter);
         if (!speechHits.empty()) {
             std::unordered_set<std::string> seenPhotoPaths;
             VideoDeduplicator videoDedup;

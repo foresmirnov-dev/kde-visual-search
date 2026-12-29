@@ -81,6 +81,14 @@ bool isVideoExt(std::string_view extLower)
     return kVid.count(extLower) > 0;
 }
 
+bool isAudioExt(std::string_view extLower)
+{
+    static const std::unordered_set<std::string_view> kAud = {
+        "ogg", "opus", "m4a", "mp3", "wav", "flac", "aac", "amr", "wma",
+    };
+    return kAud.count(extLower) > 0;
+}
+
 bool isQaOrTempFileName(std::string_view fnameLower)
 {
     return fnameLower.starts_with("qa_sheet")
@@ -106,6 +114,7 @@ bool isSkipDirName(const std::string &lower, QString &reasonOut, const std::stri
         "__pycache__", ".venv", "venv", ".git", ".cache", ".thumbnails", "thumbnails",
         "@eadir", "#recycle", "#snapshot", "$recycle.bin", "system volume information",
         "cmakefiles", ".mypy_cache", ".pytest_cache", ".ruff_cache", "lost+found",
+        "proc", "sys", "dev", "run",
     };
     if (kSkipDirNames.count(lower) > 0) {
         reasonOut = QStringLiteral("System/code cache directory (%1)").arg(QString::fromUtf8(origName.data(), static_cast<qsizetype>(origName.size())));
@@ -328,6 +337,7 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                 std::string ext;
                 bool isVideo;
                 bool isRaw;
+                bool isAudio;
             };
             std::vector<PendingEntry> pendingFiles;
             std::unordered_set<std::string> processedStems;
@@ -339,7 +349,9 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                 }
 
                 // Check hidden/special markers in the same readdir pass!
-                if (std::strcmp(cname, "CACHEDIR.TAG") == 0) {
+                if (std::strcmp(cname, "CACHEDIR.TAG") == 0
+                    || std::strcmp(cname, ".nomedia") == 0
+                    || std::strcmp(cname, ".noindex") == 0) {
                     hasCacheTag = true;
                     break;
                 }
@@ -395,7 +407,8 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     const bool stdImg = isStandardImageExt(extSv);
                     const bool rawImg = !stdImg && isCameraRawExt(extSv);
                     const bool vid = !stdImg && !rawImg && isVideoExt(extSv);
-                    if (!stdImg && !rawImg && !vid) {
+                    const bool aud = !stdImg && !rawImg && !vid && isAudioExt(extSv);
+                    if (!stdImg && !rawImg && !vid && !aud) {
                         continue;
                     }
                     if (isQaOrTempFileName(lower)) {
@@ -405,7 +418,7 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     if (stdImg) {
                         processedStems.emplace(stemOf(lower));
                     }
-                    pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg});
+                    pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg, aud});
                 } else if (dtype == DT_UNKNOWN) {
                     struct stat st {};
                     if (::fstatat(dfd, cname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
@@ -417,7 +430,8 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                         const bool stdImg = isStandardImageExt(extSv);
                         const bool rawImg = !stdImg && isCameraRawExt(extSv);
                         const bool vid = !stdImg && !rawImg && isVideoExt(extSv);
-                        if (!stdImg && !rawImg && !vid) continue;
+                        const bool aud = !stdImg && !rawImg && !vid && isAudioExt(extSv);
+                        if (!stdImg && !rawImg && !vid && !aud) continue;
                         if (isQaOrTempFileName(lower)) {
                             ++report.skippedQaFiles;
                             continue;
@@ -425,7 +439,7 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                         if (stdImg) {
                             processedStems.emplace(stemOf(lower));
                         }
-                        pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg});
+                        pendingFiles.push_back(PendingEntry{std::string(sv), lower, std::string(extSv), vid, rawImg, aud});
                     }
                 }
             }
@@ -517,6 +531,10 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                     if (fsize < settings.minVideoSizeBytes || fsize > settings.maxVideoSizeBytes) {
                         continue;
                     }
+                } else if (pe.isAudio) {
+                    if (fsize < settings.minAudioSizeBytes || fsize > settings.maxAudioSizeBytes) {
+                        continue;
+                    }
                 } else {
                     if (fsize <= 0 || fsize > settings.maxFileSizeBytes) {
                         continue;
@@ -530,6 +548,8 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
                 const QString fullQ = QString::fromUtf8(fullUtf8.data(), static_cast<qsizetype>(fullUtf8.size()));
                 if (pe.isVideo) {
                     report.candidateVideos.push_back(CandidateFile{fullQ, mtime, fsize});
+                } else if (pe.isAudio) {
+                    report.candidateAudio.push_back(CandidateFile{fullQ, mtime, fsize});
                 } else {
                     report.candidateImages.push_back(fullQ);
                     report.candidateImageFiles.push_back(CandidateFile{fullQ, mtime, fsize});

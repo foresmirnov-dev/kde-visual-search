@@ -35,6 +35,7 @@ enum class PhotoKind : int {
     Document = 4,
     TextureNoise = 5,
     Video = 6,
+    Audio = 7,
 };
 
 const char *photoKindName(PhotoKind k);

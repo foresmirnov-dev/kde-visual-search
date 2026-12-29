@@ -30,6 +30,7 @@ const char *photoKindName(PhotoKind k)
     case PhotoKind::Document: return "document";
     case PhotoKind::TextureNoise: return "texture";
     case PhotoKind::Video: return "video";
+    case PhotoKind::Audio: return "audio";
     default: return "unknown";
     }
 }
@@ -44,8 +45,15 @@ std::optional<PhotoKind> parsePhotoKindToken(const QString &tok)
         || s == QStringLiteral("ролик") || s == QStringLiteral("клип")) {
         return PhotoKind::Video;
     }
-    if (s == QLatin1String("infographic") || s == QLatin1String("card") || s == QLatin1String("slide")
-        || s == QLatin1String("schema") || s == QStringLiteral("инфографика") || s == QStringLiteral("схема")) {
+    if (s == QLatin1String("audio") || s == QLatin1String("voice") || s == QLatin1String("sound")
+        || s == QStringLiteral("аудио") || s == QStringLiteral("голос")
+        || s == QStringLiteral("голосовые") || s == QStringLiteral("диктофон")) {
+        return PhotoKind::Audio;
+    }
+    if (s == QLatin1String("infographic") || s == QLatin1String("graphics") || s == QLatin1String("graphic")
+        || s == QLatin1String("card") || s == QLatin1String("slide") || s == QLatin1String("schema")
+        || s == QStringLiteral("инфографика") || s == QStringLiteral("графика")
+        || s == QStringLiteral("картинка") || s == QStringLiteral("картинки") || s == QStringLiteral("схема")) {
         return PhotoKind::Infographic;
     }
     if (s == QLatin1String("screenshot") || s == QLatin1String("ui") || s == QStringLiteral("скриншот")) {

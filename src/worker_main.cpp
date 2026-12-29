@@ -415,9 +415,10 @@ public:
         return true;
     }
 
-    bool transcribeVideo(const QString &path, std::vector<SpeechChunk> &outChunks)
+    bool transcribeVideo(const QString &path, std::vector<SpeechChunk> &outChunks, int *durationSecOut = nullptr)
     {
         outChunks.clear();
+        if (durationSecOut) *durationSecOut = 0;
         if (!ensureLoaded() || m_langs.empty()) return false;
 
         av_log_set_level(AV_LOG_QUIET);
@@ -446,6 +447,9 @@ public:
             cleanup();
             return false;
         }
+        if (durationSecOut && fmtCtx->duration > 0) {
+            *durationSecOut = static_cast<int>(fmtCtx->duration / AV_TIME_BASE);
+        }
         const AVCodec *codec = nullptr;
         const int streamIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
         if (streamIdx < 0 || !codec) {
@@ -455,7 +459,8 @@ public:
 
         codecCtx = avcodec_alloc_context3(codec);
         if (!codecCtx || avcodec_parameters_to_context(codecCtx, fmtCtx->streams[streamIdx]->codecpar) < 0
-            || avcodec_open2(codecCtx, codec, nullptr) < 0) {
+            || avcodec_open2(codecCtx, codec, nullptr) < 0
+            || codecCtx->sample_rate <= 0) {
             cleanup();
             return false;
         }
@@ -580,10 +585,12 @@ public:
 
         std::vector<float> tmpOut;
         auto pushFrameAudio = [&](const AVFrame *f) {
-            const int dstNb = static_cast<int>(av_rescale_rnd(
+            if (!f || f->nb_samples <= 0) return;
+            const int64_t dstNb64 = av_rescale_rnd(
                 swr_get_delay(swrCtx, codecCtx->sample_rate) + f->nb_samples,
-                16000, codecCtx->sample_rate, AV_ROUND_UP));
-            if (dstNb <= 0) return;
+                16000, codecCtx->sample_rate, AV_ROUND_UP);
+            if (dstNb64 <= 0 || dstNb64 > 16000LL * 120LL) return;
+            const int dstNb = static_cast<int>(dstNb64);
             tmpOut.resize(static_cast<std::size_t>(dstNb));
             uint8_t *outPlanes[1] = {reinterpret_cast<uint8_t *>(tmpOut.data())};
             const int got = swr_convert(swrCtx, outPlanes, dstNb,
@@ -603,7 +610,12 @@ public:
             }
         };
 
-        while (totalSamples < kMaxSamples && !noSpeechDetected && av_read_frame(fmtCtx, pkt) >= 0) {
+        constexpr int kMaxAudioPackets = 250000;
+        int packetsRead = 0;
+        while (totalSamples < kMaxSamples && !noSpeechDetected
+               && packetsRead < kMaxAudioPackets
+               && av_read_frame(fmtCtx, pkt) >= 0) {
+            ++packetsRead;
             if (pkt->stream_index != streamIdx) {
                 av_packet_unref(pkt);
                 continue;
@@ -731,6 +743,53 @@ int main(int argc, char **argv)
         res.insert(QStringLiteral("mtime"), static_cast<qint64>(mtime));
         res.insert(QStringLiteral("size"), static_cast<qint64>(fsize));
 
+        if (media == QLatin1String("audio")) {
+#if defined(HAVE_FFMPEG) && defined(HAVE_TINYASR)
+            if (!enableAsr) {
+                res.insert(QStringLiteral("ok"), false);
+                res.insert(QStringLiteral("skip"), false);
+                res.insert(QStringLiteral("fatalEnv"), true);
+                res.insert(QStringLiteral("error"), QStringLiteral("Audio speech indexing disabled"));
+                emitJson(protoOut, res);
+                continue;
+            }
+            std::vector<SpeechChunk> chunks;
+            int durSec = 0;
+            const bool transcribed = asrRuntime.transcribeVideo(path, chunks, &durSec);
+            QJsonArray speechArr;
+            if (transcribed) {
+                for (const auto &sc : chunks) {
+                    QJsonObject so;
+                    so.insert(QStringLiteral("t"), sc.timestampSec);
+                    so.insert(QStringLiteral("text"), sc.text);
+                    speechArr.append(so);
+                }
+            }
+            if (speechArr.isEmpty()) {
+                res.insert(QStringLiteral("ok"), false);
+                res.insert(QStringLiteral("skip"), true);
+                res.insert(QStringLiteral("error"), QStringLiteral("No speech detected in audio"));
+                emitJson(protoOut, res);
+                continue;
+            }
+            res.insert(QStringLiteral("ok"), true);
+            res.insert(QStringLiteral("w"), 0);
+            res.insert(QStringLiteral("h"), 0);
+            res.insert(QStringLiteral("durationSec"), durSec);
+            res.insert(QStringLiteral("hash"), providedHash.isEmpty() ? computeFastFileHash(path, fsize) : providedHash);
+            res.insert(QStringLiteral("speech"), speechArr);
+            res.insert(QStringLiteral("rssMb"), currentRssMb());
+            emitJson(protoOut, res);
+#else
+            res.insert(QStringLiteral("ok"), false);
+            res.insert(QStringLiteral("skip"), false);
+            res.insert(QStringLiteral("fatalEnv"), true);
+            res.insert(QStringLiteral("error"), QStringLiteral("Built without FFmpeg/TinyASR audio support"));
+            emitJson(protoOut, res);
+#endif
+            continue;
+        }
+
         if (media == QLatin1String("video")) {
 #ifdef HAVE_FFMPEG
             std::vector<DecodedVideoFrame> frames;
@@ -795,7 +854,8 @@ int main(int argc, char **argv)
             emitJson(protoOut, res);
 #else
             res.insert(QStringLiteral("ok"), false);
-            res.insert(QStringLiteral("skip"), true);
+            res.insert(QStringLiteral("skip"), false);
+            res.insert(QStringLiteral("fatalEnv"), true);
             res.insert(QStringLiteral("error"), QStringLiteral("Built without FFmpeg support"));
             emitJson(protoOut, res);
 #endif
@@ -847,8 +907,14 @@ int main(int argc, char **argv)
         std::string err;
         const auto emb = engine.encodeImage(img, &err);
         if (!emb.has_value()) {
+            const bool fatalEnv = (err.find("not installed") != std::string::npos)
+                || (err.find("backend plugins") != std::string::npos)
+                || (err.find("Model file not found") != std::string::npos);
             res.insert(QStringLiteral("ok"), false);
-            res.insert(QStringLiteral("skip"), true);
+            res.insert(QStringLiteral("skip"), !fatalEnv);
+            if (fatalEnv) {
+                res.insert(QStringLiteral("fatalEnv"), true);
+            }
             res.insert(QStringLiteral("error"), QString::fromStdString(err));
             emitJson(protoOut, res);
             continue;

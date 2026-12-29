@@ -6,6 +6,8 @@
 #include "search_service.h"
 #include "exif_classifier.h"
 
+#include <kde_inference/engine.h>
+
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -20,6 +22,7 @@
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QMetaObject>
+#include <QPointer>
 #include <QProcess>
 #include <QStandardPaths>
 
@@ -139,14 +142,18 @@ SearchService::SearchService(QObject *parent)
     if (auto *app = QCoreApplication::instance()) {
         connect(app, &QCoreApplication::aboutToQuit, this, [this]() {
             stopBackgroundIndexing();
+            m_dbusPool.waitForDone(5000);
             m_engine.releaseAllSessions();
         });
     }
+    // Bound concurrent D-Bus async helper tasks (Similar/Estimate/Advisor) to prevent fork/CPU DoS.
+    m_dbusPool.setMaxThreadCount(2);
 }
 
 SearchService::~SearchService()
 {
     stopBackgroundIndexing();
+    m_dbusPool.waitForDone(5000);
     m_engine.releaseAllSessions();
 }
 
@@ -347,13 +354,33 @@ void SearchService::stopBackgroundIndexing()
 void SearchService::indexingLoop(ScanSettings settings)
 {
     try {
+        // 0. Pre-flight check: verify inference backends and SigLIP2 models exist before scanning/indexing
+        //    so a fresh install without downloaded models NEVER poisons index.db with status=0 skips!
+        const bool hasBackends = !KdeInference::Engine::listBackends().empty();
+        const bool hasVision = !KdeInference::Engine::resolveModel("siglip2-vision-fp16", "vision/siglip2-base/vision_model_fp16.onnx").empty()
+            || !KdeInference::Engine::resolveModel("siglip2-vision", "vision/siglip2-base/vision_model_int8.onnx").empty()
+            || !KdeInference::Engine::resolveModel("siglip2-vision-fp32", "vision/siglip2-base/vision_model.onnx").empty();
+        const bool hasText = !KdeInference::Engine::resolveModel("siglip2-text-fp16", "vision/siglip2-base/text_model_fp16.onnx").empty()
+            || !KdeInference::Engine::resolveModel("siglip2-text", "vision/siglip2-base/text_model_int8.onnx").empty()
+            || !KdeInference::Engine::resolveModel("siglip2-text-fp32", "vision/siglip2-base/text_model.onnx").empty();
+        if (!hasBackends || !hasVision || !hasText) {
+            m_modelsMissing.store(true);
+            qCWarning(KDE_VISUAL_SEARCH)
+                << "Smart Search models or inference backends are not installed yet — pausing indexing cleanly (no DB rows skipped).";
+            m_indexing.store(false);
+            m_queueRemaining.store(0);
+            return;
+        }
+        m_modelsMissing.store(false);
+
         // 1. Prune deleted files under mounted roots (protects unmounted volumes & external roots).
         m_store.pruneMissing(settings.includeFolders);
 
-        // 2. Smart directory advisor scan (POSIX fast pass with pre-fetched mtime & size for images + videos).
+        // 2. Smart directory advisor scan (POSIX fast pass with pre-fetched mtime & size for images + videos + audio).
         const AdvisorReport advice = scanAndAdvise(settings);
         const auto &imageFiles = advice.candidateImageFiles;
         const auto &videoFiles = advice.candidateVideos;
+        const auto &audioFiles = advice.candidateAudio;
 
         // Collect unique visited parent directories for event-driven KDirWatch (inotify).
         std::unordered_set<std::string> visitedDirSet;
@@ -391,9 +418,12 @@ void SearchService::indexingLoop(ScanSettings settings)
         }
 
         std::unordered_set<std::string> allowedVideos;
-        allowedVideos.reserve(videoFiles.size());
+        allowedVideos.reserve(videoFiles.size() + audioFiles.size());
         for (const auto &vf : videoFiles) {
             allowedVideos.insert(vf.path.toUtf8().toStdString());
+        }
+        for (const auto &af : audioFiles) {
+            allowedVideos.insert(af.path.toUtf8().toStdString());
         }
         m_store.pruneExcludedVideos(allowedVideos, settings.includeFolders);
 
@@ -428,8 +458,46 @@ void SearchService::indexingLoop(ScanSettings settings)
             }
         }
 
-        // Index videos strictly on AC power (never drain battery decoding video keyframes).
+        // Stratified 5-file probe ordering per directory: pick 5 evenly spaced files (0, N/4, N/2, 3N/4, N-1)
+        // first in each folder so a folder starting with 5 icons followed by 500 real photos is NEVER falsely skipped!
+        if (pendingImages.size() > 5) {
+            std::vector<CandidateFile> reordered;
+            reordered.reserve(pendingImages.size());
+            std::unordered_map<std::string, std::vector<std::size_t>> byDir;
+            std::vector<std::string> dirOrder;
+            for (std::size_t i = 0; i < pendingImages.size(); ++i) {
+                const auto slash = pendingImages[i].path.lastIndexOf(QLatin1Char('/'));
+                const std::string dirKey = (slash > 0) ? pendingImages[i].path.left(slash).toUtf8().toStdString() : std::string();
+                auto &vec = byDir[dirKey];
+                if (vec.empty()) dirOrder.push_back(dirKey);
+                vec.push_back(i);
+            }
+            for (const std::string &dk : dirOrder) {
+                const auto &idxs = byDir[dk];
+                const std::size_t n = idxs.size();
+                if (n <= 5) {
+                    for (std::size_t idx : idxs) reordered.push_back(pendingImages[idx]);
+                    continue;
+                }
+                std::unordered_set<std::size_t> picked;
+                const std::array<std::size_t, 5> samplePos = {0, n / 4, n / 2, (3 * n) / 4, n - 1};
+                for (std::size_t pos : samplePos) {
+                    if (picked.insert(pos).second) {
+                        reordered.push_back(pendingImages[idxs[pos]]);
+                    }
+                }
+                for (std::size_t pos = 0; pos < n; ++pos) {
+                    if (picked.count(pos) == 0) {
+                        reordered.push_back(pendingImages[idxs[pos]]);
+                    }
+                }
+            }
+            pendingImages = std::move(reordered);
+        }
+
+        // Index videos & audio speech strictly on AC power (never drain battery decoding media).
         std::vector<CandidateFile> pendingVideos;
+        std::vector<CandidateFile> pendingAudio;
         if (!m_onBattery.load() && !m_powerSaver.load()) {
             pendingVideos.reserve(videoFiles.size());
             for (const auto &vf : videoFiles) {
@@ -438,19 +506,28 @@ void SearchService::indexingLoop(ScanSettings settings)
                     pendingVideos.push_back(vf);
                 }
             }
+            pendingAudio.reserve(audioFiles.size());
+            for (const auto &af : audioFiles) {
+                if (m_stop.load() || isPaused()) break;
+                if (!m_store.isVideoUpToDate(af.path, af.mtime, af.size)) {
+                    pendingAudio.push_back(af);
+                }
+            }
         }
 
-        const std::size_t totalPending = pendingImages.size() + pendingVideos.size();
-        m_totalCandidates.store(static_cast<int>(imageFiles.size() + videoFiles.size()));
+        const std::size_t totalPending = pendingImages.size() + pendingVideos.size() + pendingAudio.size();
+        m_totalCandidates.store(static_cast<int>(imageFiles.size() + videoFiles.size() + audioFiles.size()));
         m_skippedDirsCount.store(static_cast<int>(advice.skippedDirs.size()));
         m_queueRemaining.store(static_cast<int>(totalPending));
         qCInfo(KDE_VISUAL_SEARCH) << "Smart scan:" << imageFiles.size() << "images,"
-                                  << videoFiles.size() << "videos,"
+                                  << videoFiles.size() << "videos," << audioFiles.size() << "audio,"
                                   << advice.skippedDirs.size() << "dirs skipped,"
                                   << advice.skippedQaFiles << "QA sheets skipped,"
                                   << advice.skippedRawDuplicates << "RAW/ready/webp dups skipped,"
-                                  << pendingImages.size() << "images +" << pendingVideos.size() << "videos to index,"
-                                  << m_store.count() << "images +" << m_store.videoCount() << "videos cached";
+                                  << pendingImages.size() << "images +" << pendingVideos.size() << "videos +"
+                                  << pendingAudio.size() << "audio to index,"
+                                  << m_store.count() << "images +" << m_store.countByKind(PhotoKind::Video) << "videos +"
+                                  << m_store.countByKind(PhotoKind::Audio) << "audio cached";
 
         struct FolderProbe {
             int total = 0;
@@ -607,12 +684,18 @@ void SearchService::indexingLoop(ScanSettings settings)
                         } else {
                             m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                         }
-                    } else {
+                    } else if (obj.value(QStringLiteral("fatalEnv")).toBool()) {
+                        m_modelsMissing.store(true);
+                        qCWarning(KDE_VISUAL_SEARCH) << "Fatal worker environment error — stopping batch without poisoning DB:"
+                                                     << obj.value(QStringLiteral("error")).toString();
+                        break;
+                    } else if (obj.value(QStringLiteral("skip")).toBool(true)) {
                         m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
                     }
                 }
             } else {
-                m_store.markSkipped(path, mtime, fsize, m_engine.modelName());
+                qCWarning(KDE_VISUAL_SEARCH) << "Worker binary unavailable — aborting image batch without poisoning DB";
+                break;
             }
 
             ++done;
@@ -696,12 +779,95 @@ void SearchService::indexingLoop(ScanSettings settings)
                         } else {
                             m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
                         }
-                    } else {
+                    } else if (obj.value(QStringLiteral("fatalEnv")).toBool()) {
+                        qCWarning(KDE_VISUAL_SEARCH) << "Video indexing unavailable in current build — leaving videos unskipped:"
+                                                     << obj.value(QStringLiteral("error")).toString();
+                        break;
+                    } else if (obj.value(QStringLiteral("skip")).toBool(true)) {
                         m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
                     }
                 }
             } else {
-                m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
+                break;
+            }
+
+            ++done;
+            m_queueRemaining.store(static_cast<int>(totalPending - done));
+        }
+
+        // Index audio / voice recordings via TinyASR speech-to-text (timestamps + snippets in FTS5).
+        for (const auto &af : pendingAudio) {
+            if (m_stop.load() || isPaused() || m_onBattery.load() || m_powerSaver.load()) break;
+
+            if (processedInCurrentWorker >= kWorkerRecycleBatch || lastWorkerRssMb > kWorkerMaxRssMb) {
+                stopWorker();
+            }
+
+            if (ensureWorker()) {
+                QJsonObject reqObj;
+                reqObj.insert(QStringLiteral("path"), af.path);
+                reqObj.insert(QStringLiteral("media"), QStringLiteral("audio"));
+                reqObj.insert(QStringLiteral("mtime"), static_cast<qint64>(af.mtime));
+                reqObj.insert(QStringLiteral("size"), static_cast<qint64>(af.size));
+                const QByteArray reqLine = QJsonDocument(reqObj).toJson(QJsonDocument::Compact) + '\n';
+                workerProc->write(reqLine);
+                workerProc->waitForBytesWritten(3000);
+
+                QByteArray respLine;
+                const QDateTime deadline = QDateTime::currentDateTimeUtc().addMSecs(45'000);
+                bool gotLine = false;
+                while (!m_stop.load() && !isPaused() && QDateTime::currentDateTimeUtc() < deadline) {
+                    if (workerProc->canReadLine()) {
+                        respLine = workerProc->readLine().trimmed();
+                        gotLine = true;
+                        break;
+                    }
+                    if (workerProc->state() != QProcess::Running) break;
+                    workerProc->waitForReadyRead(250);
+                }
+                if (m_stop.load() || isPaused()) break;
+
+                if (!gotLine) {
+                    qCWarning(KDE_VISUAL_SEARCH) << "Isolated worker timed out on audio" << af.path << "— skipping";
+                    m_store.markVideoSkipped(af.path, af.mtime, af.size, m_engine.modelName());
+                    stopWorker();
+                } else {
+                    processedInCurrentWorker += 4;
+                    const QJsonObject obj = QJsonDocument::fromJson(respLine).object();
+                    lastWorkerRssMb = obj.value(QStringLiteral("rssMb")).toInteger(lastWorkerRssMb);
+                    if (obj.value(QStringLiteral("ok")).toBool()) {
+                        std::vector<SpeechSegment> speechSegs;
+                        const QJsonArray sArr = obj.value(QStringLiteral("speech")).toArray();
+                        speechSegs.reserve(static_cast<std::size_t>(sArr.size()));
+                        for (const QJsonValue &sv : sArr) {
+                            const QJsonObject so = sv.toObject();
+                            const QString stxt = so.value(QStringLiteral("text")).toString().simplified();
+                            if (!stxt.isEmpty()) {
+                                speechSegs.push_back(SpeechSegment{so.value(QStringLiteral("t")).toInt(0), stxt});
+                            }
+                        }
+                        if (!speechSegs.empty()) {
+                            PhotoMeta am;
+                            am.path = af.path;
+                            am.mtime = af.mtime;
+                            am.size = af.size;
+                            am.durationSec = obj.value(QStringLiteral("durationSec")).toInt(0);
+                            am.kind = PhotoKind::Audio;
+                            am.hash = obj.value(QStringLiteral("hash")).toString();
+                            m_store.upsertVideo(am, {}, m_engine.modelName(), speechSegs);
+                        } else {
+                            m_store.markVideoSkipped(af.path, af.mtime, af.size, m_engine.modelName());
+                        }
+                    } else if (obj.value(QStringLiteral("fatalEnv")).toBool()) {
+                        qCWarning(KDE_VISUAL_SEARCH) << "Audio speech indexing unavailable — leaving audio unskipped:"
+                                                     << obj.value(QStringLiteral("error")).toString();
+                        break;
+                    } else if (obj.value(QStringLiteral("skip")).toBool(true)) {
+                        m_store.markVideoSkipped(af.path, af.mtime, af.size, m_engine.modelName());
+                    }
+                }
+            } else {
+                break;
             }
 
             ++done;
@@ -836,16 +1002,17 @@ QString SearchService::SimilarJson(const QString &imagePath, int limit)
         return buildHitsJson(*refQ);
     }
 
-    // Unindexed reference image: run isolated worker asynchronously via D-Bus delayed reply
-    // so the main D-Bus event loop is NEVER blocked!
+    // Unindexed reference image: run isolated worker on the bounded QThreadPool via D-Bus delayed reply
+    // (prevents both main-loop blocking, use-after-free on daemon shutdown, and fork/CPU DoS).
     if (calledFromDBus() && QFileInfo::exists(cleanPath)) {
         setDelayedReply(true);
         const QDBusMessage reqMsg = message();
         const QDBusConnection conn = connection();
         const QString workerBin = resolveWorkerBinary();
-        std::thread([this, cleanPath, workerBin, reqMsg, conn, buildHitsJson]() {
+        QPointer<SearchService> self(this);
+        m_dbusPool.start([self, cleanPath, workerBin, reqMsg, conn, buildHitsJson]() {
             QString result = QStringLiteral("[]");
-            if (!workerBin.isEmpty()) {
+            if (self && !workerBin.isEmpty()) {
                 QProcess proc;
                 proc.setProcessChannelMode(QProcess::SeparateChannels);
                 proc.start(workerBin, QStringList{});
@@ -857,14 +1024,14 @@ QString SearchService::SimilarJson(const QString &imagePath, int limit)
                     if (proc.waitForFinished(25'000)) {
                         const QJsonObject obj = QJsonDocument::fromJson(proc.readLine().trimmed()).object();
                         QuantizedEmbedding qtmp;
-                        if (obj.value(QStringLiteral("ok")).toBool() && decodeWorkerEmbedding(obj, qtmp)) {
+                        if (self && obj.value(QStringLiteral("ok")).toBool() && decodeWorkerEmbedding(obj, qtmp)) {
                             result = buildHitsJson(qtmp);
                         }
                     }
                 }
             }
             conn.send(reqMsg.createReply(result));
-        }).detach();
+        });
         return {};
     }
     return QStringLiteral("[]");
@@ -886,9 +1053,9 @@ QString SearchService::EstimateJson(const QString &folder)
         setDelayedReply(true);
         const QDBusMessage reqMsg = message();
         const QDBusConnection conn = connection();
-        std::thread([compute, reqMsg, conn]() {
+        m_dbusPool.start([compute, reqMsg, conn]() {
             conn.send(reqMsg.createReply(compute()));
-        }).detach();
+        });
         return {};
     }
     return compute();
@@ -922,9 +1089,9 @@ QString SearchService::AdvisorJson()
         setDelayedReply(true);
         const QDBusMessage reqMsg = message();
         const QDBusConnection conn = connection();
-        std::thread([compute, reqMsg, conn]() {
+        m_dbusPool.start([compute, reqMsg, conn]() {
             conn.send(reqMsg.createReply(compute()));
-        }).detach();
+        });
         return {};
     }
     return compute();
@@ -934,11 +1101,21 @@ QString SearchService::StatusJson()
 {
     QJsonObject kinds;
     kinds.insert(QStringLiteral("photo"), static_cast<qint64>(m_store.countByKind(PhotoKind::Photo)));
-    kinds.insert(QStringLiteral("video"), static_cast<qint64>(m_store.videoCount()));
+    kinds.insert(QStringLiteral("video"), static_cast<qint64>(m_store.countByKind(PhotoKind::Video)));
+    kinds.insert(QStringLiteral("audio"), static_cast<qint64>(m_store.countByKind(PhotoKind::Audio)));
     kinds.insert(QStringLiteral("infographic"), static_cast<qint64>(m_store.countByKind(PhotoKind::Infographic)));
     kinds.insert(QStringLiteral("screenshot"), static_cast<qint64>(m_store.countByKind(PhotoKind::Screenshot)));
     kinds.insert(QStringLiteral("document"), static_cast<qint64>(m_store.countByKind(PhotoKind::Document)));
     kinds.insert(QStringLiteral("texture"), static_cast<qint64>(m_store.countByKind(PhotoKind::TextureNoise)));
+
+    QJsonArray backendsArr;
+    for (const auto &bi : KdeInference::Engine::listBackends()) {
+        QStringList devNames;
+        for (const auto d : bi.devices) {
+            devNames.append(QString::fromLatin1(KdeInference::deviceKindName(d)));
+        }
+        backendsArr.append(QStringLiteral("%1 (%2)").arg(QString::fromStdString(bi.id), devNames.join(QStringLiteral("/"))));
+    }
 
     const bool paused = isPaused();
     QString pauseReason;
@@ -960,12 +1137,15 @@ QString SearchService::StatusJson()
 
     QJsonObject obj;
     obj.insert(QStringLiteral("indexedCount"), static_cast<qint64>(m_store.count()));
-    obj.insert(QStringLiteral("indexedVideos"), static_cast<qint64>(m_store.videoCount()));
+    obj.insert(QStringLiteral("indexedVideos"), static_cast<qint64>(m_store.countByKind(PhotoKind::Video)));
+    obj.insert(QStringLiteral("indexedAudio"), static_cast<qint64>(m_store.countByKind(PhotoKind::Audio)));
     obj.insert(QStringLiteral("indexedVideoFrames"), static_cast<qint64>(m_store.videoFrameCount()));
     obj.insert(QStringLiteral("dbSizeBytes"), dbFi.exists() ? dbFi.size() : 0);
     obj.insert(QStringLiteral("totalCandidates"), m_totalCandidates.load());
     obj.insert(QStringLiteral("skippedDirsCount"), m_skippedDirsCount.load());
     obj.insert(QStringLiteral("kinds"), kinds);
+    obj.insert(QStringLiteral("modelsMissing"), m_modelsMissing.load());
+    obj.insert(QStringLiteral("availableBackends"), backendsArr);
     obj.insert(QStringLiteral("indexing"), m_indexing.load());
     obj.insert(QStringLiteral("paused"), paused);
     obj.insert(QStringLiteral("pauseReason"), pauseReason);

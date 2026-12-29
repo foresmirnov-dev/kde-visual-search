@@ -21,8 +21,9 @@ if(PkgConfig_FOUND)
     pkg_check_modules(EXIV2 IMPORTED_TARGET exiv2)
     pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libswscale libswresample libavutil)
 endif()
-find_library(TINYASR_LIBRARY NAMES tinyasr PATHS "$ENV{HOME}/.local/lib" "/usr/local/lib" "/usr/lib")
-find_path(TINYASR_INCLUDE_DIR NAMES tinyasr.h PATHS "$ENV{HOME}/.local/include" "/usr/local/include" "/usr/include")
+find_library(TINYASR_LIBRARY NAMES tinyasr HINTS "$ENV{HOME}/.local/lib" "/usr/local/lib" "/usr/lib")
+find_path(TINYASR_INCLUDE_DIR NAMES tinyasr.h HINTS "$ENV{HOME}/.local/include" "/usr/local/include" "/usr/include")
+find_path(TINYLID_INCLUDE_DIR NAMES tinylid.h HINTS "${TINYASR_INCLUDE_DIR}" "$ENV{HOME}/.local/include" "/usr/local/include" "/usr/include")
 find_package(KdeInference REQUIRED)
 find_package(SQLite3 REQUIRED)
 
@@ -79,10 +80,10 @@ target_link_libraries(kde-visual-search-worker PRIVATE
 if(FFMPEG_FOUND)
     target_compile_definitions(kde-visual-search-worker PRIVATE HAVE_FFMPEG=1)
     target_link_libraries(kde-visual-search-worker PRIVATE PkgConfig::FFMPEG)
-    if(TINYASR_LIBRARY AND TINYASR_INCLUDE_DIR)
-        message(STATUS "Found TinyASR: ${TINYASR_LIBRARY} (enabling speech-in-video indexing in isolated worker)")
+    if(TINYASR_LIBRARY AND TINYASR_INCLUDE_DIR AND TINYLID_INCLUDE_DIR)
+        message(STATUS "Found TinyASR: ${TINYASR_LIBRARY} (enabling speech-in-video & audio indexing in isolated worker)")
         target_compile_definitions(kde-visual-search-worker PRIVATE HAVE_TINYASR=1)
-        target_include_directories(kde-visual-search-worker PRIVATE "${TINYASR_INCLUDE_DIR}")
+        target_include_directories(kde-visual-search-worker PRIVATE "${TINYASR_INCLUDE_DIR}" "${TINYLID_INCLUDE_DIR}")
         target_link_libraries(kde-visual-search-worker PRIVATE "${TINYASR_LIBRARY}" dl m pthread)
     endif()
 endif()
@@ -118,6 +119,17 @@ if(KF6Baloo_FOUND)
     target_link_libraries(kio_aisearch PRIVATE KF6::Baloo)
 endif()
 
+configure_file(
+    data/kde-visual-searchd.service.in
+    ${CMAKE_CURRENT_BINARY_DIR}/kde-visual-searchd.service
+    @ONLY
+)
+configure_file(
+    data/org.kde.KdeVisualSearch1.service.in
+    ${CMAKE_CURRENT_BINARY_DIR}/org.kde.KdeVisualSearch1.service
+    @ONLY
+)
+
 install(TARGETS kde-visual-searchd kde-visual-search kde-visual-search-worker
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
@@ -126,6 +138,12 @@ install(TARGETS kio_aisearch
 )
 install(FILES data/plasma-runner-kde-visual-search.desktop
     DESTINATION "${CMAKE_INSTALL_DATADIR}/krunner/dbusplugins"
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.KdeVisualSearch1.service
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/dbus-1/services"
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/kde-visual-searchd.service
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/systemd/user"
 )
 
 if(BUILD_TESTING)

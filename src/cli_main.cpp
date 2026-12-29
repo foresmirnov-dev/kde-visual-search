@@ -254,11 +254,21 @@ int main(int argc, char **argv)
             const int64_t fsize = fi.size();
             if (store.isUpToDate(path, mtime, fsize)) continue;
 
+            QImageReader::setAllocationLimit(128);
             QImageReader reader(path);
             reader.setAutoTransform(true);
             const QSize sz = reader.size();
-            if (sz.isValid() && (sz.width() > 384 || sz.height() > 384)) {
-                reader.setScaledSize(sz.scaled(320, 320, Qt::KeepAspectRatio));
+            if (sz.isValid()) {
+                if (sz.width() <= 0 || sz.height() <= 0
+                    || static_cast<qint64>(sz.width()) * static_cast<qint64>(sz.height()) > 60'000'000LL) {
+                    continue;
+                }
+                if (sz.width() > 384 || sz.height() > 384) {
+                    QSize scaled = sz.scaled(320, 320, Qt::KeepAspectRatio);
+                    scaled.setWidth(std::max(1, scaled.width()));
+                    scaled.setHeight(std::max(1, scaled.height()));
+                    reader.setScaledSize(scaled);
+                }
             }
             const QImage img = reader.read();
             if (img.isNull()) continue;

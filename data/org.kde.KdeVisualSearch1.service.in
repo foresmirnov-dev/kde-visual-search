@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+[D-BUS Service]
+Name=org.kde.KdeVisualSearch1
+Exec=@CMAKE_INSTALL_FULL_BINDIR@/kde-visual-searchd
+SystemdService=kde-visual-searchd.service

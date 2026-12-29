@@ -104,11 +104,22 @@ ParsedQuery parseRunnerQuery(const QString &raw)
 RemoteImage makeThumbnail(const QString &path)
 {
     RemoteImage out;
+    // Guard main daemon against hostile image-bombs (KRunner thumbnails run in-process).
+    QImageReader::setAllocationLimit(64);
     QImageReader reader(path);
     reader.setAutoTransform(true);
     const QSize sz = reader.size();
-    if (sz.isValid() && (sz.width() > 96 || sz.height() > 96)) {
-        reader.setScaledSize(sz.scaled(64, 64, Qt::KeepAspectRatio));
+    if (sz.isValid()) {
+        if (sz.width() <= 0 || sz.height() <= 0
+            || static_cast<qint64>(sz.width()) * static_cast<qint64>(sz.height()) > 60'000'000LL) {
+            return out;
+        }
+        if (sz.width() > 96 || sz.height() > 96) {
+            QSize scaled = sz.scaled(64, 64, Qt::KeepAspectRatio);
+            scaled.setWidth(std::max(1, scaled.width()));
+            scaled.setHeight(std::max(1, scaled.height()));
+            reader.setScaledSize(scaled);
+        }
     }
     QImage img = reader.read();
     if (img.isNull()) return out;
@@ -254,20 +265,28 @@ void KRunnerAdaptor::Run(const QString &matchId, const QString &actionId)
 
     if (matchId.startsWith(QLatin1String("aisearch:/"))) {
         proc.setProgram(QStringLiteral("dolphin"));
-        proc.setArguments({matchId});
+        proc.setArguments({QStringLiteral("--"), matchId});
         proc.startDetached();
         return;
     }
 
+    // Security: validate matchId is an existing absolute local file before launching external tools
+    // (prevents arbitrary URL opening or CLI flag injection over session D-Bus).
+    const QFileInfo fi(matchId);
+    if (!fi.isAbsolute() || !fi.exists()) {
+        return;
+    }
+    const QString cleanPath = fi.absoluteFilePath();
+
     if (actionId == QLatin1String("open-folder")) {
         proc.setProgram(QStringLiteral("dolphin"));
-        proc.setArguments({QStringLiteral("--select"), matchId});
+        proc.setArguments({QStringLiteral("--select"), QStringLiteral("--"), cleanPath});
         proc.startDetached();
         return;
     }
 
     proc.setProgram(QStringLiteral("xdg-open"));
-    proc.setArguments({matchId});
+    proc.setArguments({QStringLiteral("--"), cleanPath});
     proc.startDetached();
 }
 

@@ -118,10 +118,11 @@ public:
                      const std::vector<SpeechSegment> &speech = {});
     bool markVideoSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName);
 
-    /// Sub-millisecond SQLite FTS5 search over indexed spoken transcripts in videos (returns exact timestamp + snippet).
+    /// Sub-millisecond SQLite FTS5 search over indexed spoken transcripts in videos and audio files.
     std::vector<SearchHit> searchVideoSpeech(const QString &query,
                                              const QString &folderPrefix = {},
-                                             int limit = 40) const;
+                                             int limit = 40,
+                                             std::optional<PhotoKind> kindFilter = std::nullopt) const;
 
     /// Retroactively classify any rows with kind == Unknown using already-stored embeddings (0 vision inference!).
     std::size_t backfillUnknownKinds(const std::function<PhotoKind(const QuantizedEmbedding &)> &classifier);

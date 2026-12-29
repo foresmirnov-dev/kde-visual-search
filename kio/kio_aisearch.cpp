@@ -31,6 +31,8 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <cmath>
 #include <future>
 #include <unordered_set>
 #include <vector>
@@ -98,44 +100,83 @@ QString formatTimestamp(int totalSec)
         .arg(secs, 2, 10, QLatin1Char('0'));
 }
 
+QString translitRuToLat(const QString &s)
+{
+    QString out;
+    out.reserve(s.size() * 2);
+    for (const QChar ch : s.toLower()) {
+        switch (ch.unicode()) {
+        case 0x0430: out += QLatin1Char('a'); break; // а
+        case 0x0431: out += QLatin1Char('b'); break; // б
+        case 0x0432: out += QLatin1Char('v'); break; // в
+        case 0x0433: out += QLatin1Char('g'); break; // г
+        case 0x0434: out += QLatin1Char('d'); break; // д
+        case 0x0435: case 0x0451: out += QLatin1Char('e'); break; // е, ё
+        case 0x0436: out += QLatin1String("zh"); break; // ж
+        case 0x0437: out += QLatin1Char('z'); break; // з
+        case 0x0438: case 0x0439: out += QLatin1Char('i'); break; // и, й
+        case 0x043A: out += QLatin1Char('k'); break; // к
+        case 0x043B: out += QLatin1Char('l'); break; // л
+        case 0x043C: out += QLatin1Char('m'); break; // м
+        case 0x043D: out += QLatin1Char('n'); break; // н
+        case 0x043E: out += QLatin1Char('o'); break; // о
+        case 0x043F: out += QLatin1Char('p'); break; // п
+        case 0x0440: out += QLatin1Char('r'); break; // р
+        case 0x0441: out += QLatin1Char('s'); break; // с
+        case 0x0442: out += QLatin1Char('t'); break; // т
+        case 0x0443: out += QLatin1Char('u'); break; // у
+        case 0x0444: out += QLatin1Char('f'); break; // ф
+        case 0x0445: out += QLatin1String("h"); break; // х
+        case 0x0446: out += QLatin1String("ts"); break; // ц
+        case 0x0447: out += QLatin1String("ch"); break; // ч
+        case 0x0448: out += QLatin1String("sh"); break; // ш
+        case 0x0449: out += QLatin1String("shch"); break; // щ
+        case 0x044B: out += QLatin1Char('y'); break; // ы
+        case 0x044D: out += QLatin1Char('e'); break; // э
+        case 0x044E: out += QLatin1String("yu"); break; // ю
+        case 0x044F: out += QLatin1String("ya"); break; // я
+        case 0x044A: case 0x044C: break; // ъ, ь
+        default: out += ch; break;
+        }
+    }
+    return out;
+}
+
 QString localizedKindReason(const QString &kind,
                             int timestampSec,
                             const QString &matchSource,
                             const QString &snippet)
 {
-    if (kind == QLatin1String("video")) {
+    if (kind == QLatin1String("video") || kind == QLatin1String("audio")) {
         if (matchSource == QLatin1String("speech")) {
             if (!snippet.isEmpty() && timestampSec >= 0) {
-                return i18nc("@info:tooltip reason why video matched by spoken words with timestamp and quote",
-                             "Matched in video speech · %1 — “%2”",
-                             formatTimestamp(timestampSec),
-                             snippet);
+                return QStringLiteral("%1 · “%2”").arg(formatTimestamp(timestampSec), snippet);
             }
             if (timestampSec >= 0) {
-                return i18nc("@info:tooltip reason why video matched by speech with timestamp",
-                             "Matched in video speech · %1",
+                return i18nc("@info:tooltip reason why media matched by speech with timestamp",
+                             "Speech · %1",
                              formatTimestamp(timestampSec));
             }
-            return i18nc("@info:tooltip reason why video matched by speech", "Matched in video speech");
+            return i18nc("@info:tooltip reason why media matched by speech", "Matched in speech");
         }
         if (timestampSec >= 0) {
             return i18nc("@info:tooltip reason why video matched visually with timestamp",
-                         "Matched in video frame · %1",
+                         "Frame · %1",
                          formatTimestamp(timestampSec));
         }
         return i18nc("@info:tooltip reason why video matched", "Matched in video");
     }
     if (kind == QLatin1String("photo")) {
-        return i18nc("@info:tooltip reason why file matched", "Matched by image content · Photo");
+        return i18nc("@info:tooltip reason why file matched", "Photo · visual match");
     }
     if (kind == QLatin1String("infographic")) {
-        return i18nc("@info:tooltip reason why file matched", "Matched by image content · Infographic");
+        return i18nc("@info:tooltip reason why file matched", "Graphic · visual match");
     }
     if (kind == QLatin1String("screenshot")) {
-        return i18nc("@info:tooltip reason why file matched", "Matched by image content · Screenshot");
+        return i18nc("@info:tooltip reason why file matched", "Screenshot · visual match");
     }
     if (kind == QLatin1String("document")) {
-        return i18nc("@info:tooltip reason why file matched", "Matched by image content · Document scan");
+        return i18nc("@info:tooltip reason why file matched", "Document scan · visual match");
     }
     return i18nc("@info:tooltip reason why file matched", "Matched by image content");
 }
@@ -241,7 +282,6 @@ public:
         const bool wantBalooDocs = (req.kind == QLatin1String("document")) && !req.query.isEmpty();
         const bool wantExact = (req.hybrid && !req.query.isEmpty() && req.kind.isEmpty()) || wantBalooDocs;
         std::future<std::vector<ExactHit>> exactFuture;
-#ifdef HAVE_KF6_BALOO
         if (wantExact) {
             const QString queryCopy = req.query;
             const QString folderCopy = req.folder;
@@ -255,38 +295,104 @@ public:
                     QStringLiteral("pptx"), QStringLiteral("odp"), QStringLiteral("epub"),
                     QStringLiteral("djvu"), QStringLiteral("html"), QStringLiteral("htm"),
                 };
+                bool usedBaloo = false;
+#ifdef HAVE_KF6_BALOO
                 Baloo::IndexerConfig cfg;
                 const bool balooCoversFolder = cfg.fileIndexingEnabled()
                     && (folderCopy.isEmpty() || cfg.shouldBeIndexed(folderCopy));
                 if (balooCoversFolder) {
+                    usedBaloo = true;
                     QString safeQuery = queryCopy;
                     safeQuery.replace(QLatin1Char('"'), QLatin1Char(' '));
                     Baloo::Query bq;
                     bq.setSearchString(safeQuery);
-                    // Note: Baloo::Query::addType() ANDs multiple types together, so fetch a broader batch
-                    // and filter document/office/text extensions cleanly in C++.
-                    bq.setLimit(wantBalooDocs ? 250 : 50);
+                    // Baloo::Query::addType() ANDs multiple types together and does not rank by relevance,
+                    // so fetch a broader batch and rank cleanly in C++ by filename match + length normalization.
+                    bq.setLimit(wantBalooDocs ? 300 : 120);
                     if (!folderCopy.isEmpty()) {
                         bq.setIncludeFolder(folderCopy);
                     }
                     Baloo::ResultIterator it = bq.exec();
-                    const QString reason = wantBalooDocs
-                        ? i18nc("@info:tooltip reason why document matched", "Matched document text or file name")
-                        : i18nc("@info:tooltip reason why file matched", "Matched by file name or text content");
-                    while (it.next() && out.size() < 50) {
+
+                    QStringList rawTerms = queryCopy.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                    QStringList terms;
+                    QStringList latTerms;
+                    for (const QString &t : rawTerms) {
+                        if (t.size() < 2) continue;
+                        terms.push_back(t);
+                        const QString lat = translitRuToLat(t);
+                        latTerms.push_back(lat);
+                    }
+
+                    struct RankedExact {
+                        QString path;
+                        QString reason;
+                        double score;
+                    };
+                    std::vector<RankedExact> cands;
+                    cands.reserve(256);
+
+                    while (it.next()) {
                         const QString p = it.filePath();
                         if (p.isEmpty()) continue;
-                        if (wantBalooDocs) {
-                            const QString ext = QFileInfo(p).suffix().toLower();
-                            if (!kDocExts.contains(ext)) continue;
+                        const QFileInfo fi(p);
+                        const QString ext = fi.suffix().toLower();
+                        if (wantBalooDocs && !kDocExts.contains(ext)) continue;
+
+                        const QString fnameLow = fi.fileName().toLower();
+                        const QString fnameLat = translitRuToLat(fnameLow);
+                        int matchedTerms = 0;
+                        for (int ti = 0; ti < terms.size(); ++ti) {
+                            const QString stem = (terms[ti].size() >= 5) ? terms[ti].left(terms[ti].size() - 1) : terms[ti];
+                            const QString latStem = (latTerms[ti].size() >= 5) ? latTerms[ti].left(latTerms[ti].size() - 1) : latTerms[ti];
+                            if (fnameLow.contains(stem) || (!latStem.isEmpty() && fnameLat.contains(latStem))) {
+                                ++matchedTerms;
+                            }
                         }
-                        out.push_back(ExactHit{p, reason});
+
+                        // Length-normalized relevance: strong boost for filename matches; penalize huge dump/CSV tables
+                        // when the query only appeared inside a multi-megabyte catalog file.
+                        double rankScore = 0.0;
+                        if (matchedTerms > 0) {
+                            rankScore += 100.0 * matchedTerms;
+                            if (matchedTerms == terms.size() && !terms.isEmpty()) {
+                                rankScore += 150.0;
+                            }
+                        }
+                        if (ext == QLatin1String("pdf") || ext == QLatin1String("docx")
+                            || ext == QLatin1String("odt") || ext == QLatin1String("epub")) {
+                            rankScore += 15.0;
+                        } else if (ext == QLatin1String("csv") && matchedTerms == 0) {
+                            rankScore -= 25.0;
+                        }
+                        const double sizeKb = std::max(1.0, static_cast<double>(fi.size()) / 1024.0);
+                        if (matchedTerms == 0) {
+                            rankScore -= 3.0 * std::log2(sizeKb);
+                        }
+
+                        const QString reason = (matchedTerms > 0)
+                            ? i18nc("@info:tooltip reason why document matched", "Matched file name")
+                            : (wantBalooDocs
+                                   ? i18nc("@info:tooltip reason why document matched", "Matched document text")
+                                   : i18nc("@info:tooltip reason why file matched", "Matched file content"));
+                        cands.push_back(RankedExact{p, reason, rankScore});
                     }
-                } else if (!folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
+
+                    std::stable_sort(cands.begin(), cands.end(), [](const RankedExact &a, const RankedExact &b) {
+                        return a.score > b.score;
+                    });
+                    const std::size_t keep = std::min<std::size_t>(cands.size(), 50);
+                    out.reserve(keep);
+                    for (std::size_t i = 0; i < keep; ++i) {
+                        out.push_back(ExactHit{std::move(cands[i].path), std::move(cands[i].reason)});
+                    }
+                }
+#endif
+                if (!usedBaloo && !folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
                     const QStringList terms = queryCopy.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
                     QDirIterator dit(folderCopy, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
                     int visited = 0;
-                    const QString reason = i18nc("@info:tooltip reason why file matched", "Matched by file name");
+                    const QString reason = i18nc("@info:tooltip reason why file matched", "Matched file name");
                     while (dit.hasNext() && visited < 4000 && out.size() < 50) {
                         ++visited;
                         const QString p = dit.next();
@@ -310,7 +416,6 @@ public:
                 return out;
             });
         }
-#endif
 
         QString visualQuery = req.query;
         if (!req.kind.isEmpty() && req.kind != QLatin1String("any")) {

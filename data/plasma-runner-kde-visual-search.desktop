@@ -1,14 +1,17 @@
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 [Desktop Entry]
-Name=Visual Photo Search
-Name[ru]=Поиск по смыслу фото
-Comment=Find local photos by visual meaning using SigLIP2 and libkde-inference
-Comment[ru]=Поиск локальных фотографий по смыслу (SigLIP2 и libkde-inference)
+Name=Visual & Media Search
+Name[ru]=Умный поиск фото, видео и аудио
+Comment=Find local photos, graphics, video frames, and speech using SigLIP2, TinyASR, and libkde-inference
+Comment[ru]=Поиск локальных фото, картинок, кадров видео и речи (SigLIP2, TinyASR и libkde-inference)
 X-KDE-ServiceTypes=Plasma/Runner
 Type=Service
 Icon=image-x-generic
 X-KDE-PluginInfo-Name=kde-visual-search
 X-KDE-PluginInfo-Version=0.1
-X-KDE-PluginInfo-License=LGPL
+X-KDE-PluginInfo-License=GPL-3.0-or-later
 X-KDE-PluginInfo-EnabledByDefault=true
 X-Plasma-API=DBus
 X-Plasma-DBusRunner-Service=org.kde.KdeVisualSearch1

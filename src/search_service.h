@@ -15,6 +15,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVariantMap>
 
@@ -87,6 +88,7 @@ private:
     std::atomic<bool> m_onBattery{false};
     std::atomic<bool> m_powerSaver{false};
     std::atomic<bool> m_powerOverride{false};
+    std::atomic<bool> m_modelsMissing{false};
     std::atomic<int> m_queueRemaining{0};
     std::atomic<int> m_totalCandidates{0};
     std::atomic<int> m_skippedDirsCount{0};
@@ -94,6 +96,7 @@ private:
     std::string m_lastWorkerVisionDevice;
     mutable std::mutex m_metaMutex;
     std::thread m_workerThread;
+    QThreadPool m_dbusPool;
 };
 
 } // namespace KdeVisualSearch

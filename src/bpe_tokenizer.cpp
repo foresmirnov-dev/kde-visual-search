@@ -590,10 +590,15 @@ std::vector<int64_t> SiglipBpeTokenizer::encode(const QString &text) const
         return result;
     }
 
-    const QString lowered = text.trimmed().toLower().simplified();
+    QString lowered = text.trimmed().toLower().simplified();
     if (lowered.isEmpty()) {
         result[0] = kEosId;
         return result;
+    }
+    // Bound input length before the O(N^2) BPE merge loop (SigLIP2 uses at most 64 tokens anyway).
+    constexpr qsizetype kMaxInputChars = 512;
+    if (lowered.size() > kMaxInputChars) {
+        lowered.truncate(kMaxInputChars);
     }
 
     QString normalized;
