@@ -1,0 +1,96 @@
+# SPDX-FileCopyrightText: 2026 kde-visual-search contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+cmake_minimum_required(VERSION 3.22)
+project(kde-visual-search VERSION 0.1.0 LANGUAGES CXX)
+
+include(GNUInstallDirs)
+include(CTest)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Core Gui DBus)
+find_package(KF6KIO REQUIRED)
+find_package(KF6I18n REQUIRED)
+find_package(KF6CoreAddons REQUIRED)
+find_package(KdeInference REQUIRED)
+find_package(SQLite3 REQUIRED)
+
+add_library(kde_visual_search_core STATIC
+    src/bpe_tokenizer.h
+    src/bpe_tokenizer.cpp
+    src/siglip_engine.h
+    src/siglip_engine.cpp
+    src/vector_store.h
+    src/vector_store.cpp
+    src/photo_scanner.h
+    src/photo_scanner.cpp
+)
+target_include_directories(kde_visual_search_core PUBLIC src)
+target_link_libraries(kde_visual_search_core PUBLIC
+    Qt6::Core
+    Qt6::Gui
+    KdeInference::KdeInference
+    SQLite3::SQLite3
+)
+
+add_executable(kde-visual-searchd
+    src/daemon_main.cpp
+    src/search_service.h
+    src/search_service.cpp
+    src/krunner_adaptor.h
+    src/krunner_adaptor.cpp
+)
+set_target_properties(kde-visual-searchd PROPERTIES
+    INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}"
+)
+target_link_libraries(kde-visual-searchd PRIVATE
+    kde_visual_search_core
+    Qt6::DBus
+    KF6::I18n
+)
+
+add_executable(kde-visual-search
+    src/cli_main.cpp
+)
+set_target_properties(kde-visual-search PROPERTIES
+    INSTALL_RPATH "${CMAKE_INSTALL_FULL_LIBDIR}"
+)
+target_link_libraries(kde-visual-search PRIVATE
+    kde_visual_search_core
+    Qt6::DBus
+)
+
+add_library(kio_aisearch MODULE
+    kio/kio_aisearch.cpp
+)
+set_target_properties(kio_aisearch PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/kf6/kio"
+    INSTALL_RPATH "\$ORIGIN/../../../..;${CMAKE_INSTALL_FULL_LIBDIR}"
+)
+target_link_libraries(kio_aisearch PRIVATE
+    Qt6::Core
+    Qt6::DBus
+    KF6::KIOCore
+    KF6::I18n
+    KF6::CoreAddons
+)
+
+install(TARGETS kde-visual-searchd kde-visual-search
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+install(TARGETS kio_aisearch
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/qt6/plugins/kf6/kio"
+)
+install(FILES data/plasma-runner-kde-visual-search.desktop
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/krunner/dbusplugins"
+)
+
+if(BUILD_TESTING)
+    add_executable(test_visual_search tests/test_visual_search.cpp)
+    target_link_libraries(test_visual_search PRIVATE kde_visual_search_core)
+    add_test(NAME test_visual_search COMMAND test_visual_search)
+endif()

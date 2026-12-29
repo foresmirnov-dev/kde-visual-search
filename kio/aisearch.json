@@ -1,0 +1,30 @@
+{
+    "KDE-KIO-Protocols": {
+        "aisearch": {
+            "Class": ":local",
+            "Icon": "image-x-generic",
+            "deleting": false,
+            "input": "none",
+            "linking": false,
+            "listing": [
+                "Name",
+                "Type",
+                "Size",
+                "Date",
+                "AccessDate",
+                "Access",
+                "Owner",
+                "Group",
+                "Link"
+            ],
+            "makedir": false,
+            "maxInstances": 4,
+            "moving": false,
+            "output": "filesystem",
+            "protocol": "aisearch",
+            "reading": true,
+            "source": false,
+            "writing": false
+        }
+    }
+}

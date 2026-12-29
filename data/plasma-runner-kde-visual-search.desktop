@@ -1,0 +1,19 @@
+[Desktop Entry]
+Name=Visual Photo Search
+Name[ru]=Поиск по смыслу фото
+Comment=Find local photos by visual meaning using SigLIP2 and libkde-inference
+Comment[ru]=Поиск локальных фотографий по смыслу (SigLIP2 и libkde-inference)
+X-KDE-ServiceTypes=Plasma/Runner
+Type=Service
+Icon=image-x-generic
+X-KDE-PluginInfo-Name=kde-visual-search
+X-KDE-PluginInfo-Version=0.1
+X-KDE-PluginInfo-License=LGPL
+X-KDE-PluginInfo-EnabledByDefault=true
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=org.kde.KdeVisualSearch1
+X-Plasma-DBusRunner-Path=/runner
+X-Plasma-Request-Actions-Once=true
+X-Plasma-Runner-Min-Letter-Count=3
+X-Plasma-Runner-Unique-Results=true
+X-Plasma-Runner-Weak-Results=true
