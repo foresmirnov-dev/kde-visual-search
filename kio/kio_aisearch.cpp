@@ -247,6 +247,14 @@ public:
             const QString folderCopy = req.folder;
             exactFuture = std::async(std::launch::async, [queryCopy, folderCopy, wantBalooDocs]() {
                 std::vector<ExactHit> out;
+                static const QStringList kDocExts = {
+                    QStringLiteral("pdf"), QStringLiteral("doc"), QStringLiteral("docx"),
+                    QStringLiteral("odt"), QStringLiteral("rtf"), QStringLiteral("txt"),
+                    QStringLiteral("md"), QStringLiteral("xls"), QStringLiteral("xlsx"),
+                    QStringLiteral("ods"), QStringLiteral("csv"), QStringLiteral("ppt"),
+                    QStringLiteral("pptx"), QStringLiteral("odp"), QStringLiteral("epub"),
+                    QStringLiteral("djvu"), QStringLiteral("html"), QStringLiteral("htm"),
+                };
                 Baloo::IndexerConfig cfg;
                 const bool balooCoversFolder = cfg.fileIndexingEnabled()
                     && (folderCopy.isEmpty() || cfg.shouldBeIndexed(folderCopy));
@@ -255,13 +263,9 @@ public:
                     safeQuery.replace(QLatin1Char('"'), QLatin1Char(' '));
                     Baloo::Query bq;
                     bq.setSearchString(safeQuery);
-                    bq.setLimit(50);
-                    if (wantBalooDocs) {
-                        bq.addType(QStringLiteral("Document"));
-                        bq.addType(QStringLiteral("Spreadsheet"));
-                        bq.addType(QStringLiteral("Presentation"));
-                        bq.addType(QStringLiteral("Text"));
-                    }
+                    // Note: Baloo::Query::addType() ANDs multiple types together, so fetch a broader batch
+                    // and filter document/office/text extensions cleanly in C++.
+                    bq.setLimit(wantBalooDocs ? 250 : 50);
                     if (!folderCopy.isEmpty()) {
                         bq.setIncludeFolder(folderCopy);
                     }
@@ -269,20 +273,16 @@ public:
                     const QString reason = wantBalooDocs
                         ? i18nc("@info:tooltip reason why document matched", "Matched document text or file name")
                         : i18nc("@info:tooltip reason why file matched", "Matched by file name or text content");
-                    while (it.next()) {
+                    while (it.next() && out.size() < 50) {
                         const QString p = it.filePath();
-                        if (!p.isEmpty()) {
-                            out.push_back(ExactHit{p, reason});
+                        if (p.isEmpty()) continue;
+                        if (wantBalooDocs) {
+                            const QString ext = QFileInfo(p).suffix().toLower();
+                            if (!kDocExts.contains(ext)) continue;
                         }
+                        out.push_back(ExactHit{p, reason});
                     }
                 } else if (!folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
-                    static const QStringList kDocExts = {
-                        QStringLiteral("pdf"), QStringLiteral("doc"), QStringLiteral("docx"),
-                        QStringLiteral("odt"), QStringLiteral("rtf"), QStringLiteral("txt"),
-                        QStringLiteral("md"), QStringLiteral("xls"), QStringLiteral("xlsx"),
-                        QStringLiteral("ods"), QStringLiteral("csv"), QStringLiteral("ppt"),
-                        QStringLiteral("pptx"), QStringLiteral("odp"),
-                    };
                     const QStringList terms = queryCopy.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
                     QDirIterator dit(folderCopy, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
                     int visited = 0;
