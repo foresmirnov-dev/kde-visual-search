@@ -50,7 +50,7 @@ target_link_libraries(kde_visual_search_core PUBLIC
     Qt6::Core
     Qt6::Gui
     KdeInference::KdeInference
-    SQLite3::SQLite3
+    SQLite::SQLite3
 )
 if(EXIV2_FOUND)
     target_compile_definitions(kde_visual_search_core PUBLIC HAVE_EXIV2=1)
