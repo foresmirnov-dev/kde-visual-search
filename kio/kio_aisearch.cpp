@@ -234,15 +234,18 @@ public:
             QString reason;
         };
 
-        // Run Baloo/filename exact search in parallel with the semantic visual D-Bus query
-        // so Dolphin Ctrl+F latency is max(Baloo, Visual) instead of Baloo + Visual!
-        const bool wantExact = req.hybrid && !req.query.isEmpty() && req.kind.isEmpty();
+        // Run Baloo/filename exact search in parallel with the semantic visual D-Bus query:
+        // - In unified hybrid mode (`All`), search all file types in Baloo.
+        // - In `Documents` mode, search real documents (PDF/DOCX/ODT/XLSX/PPTX/TXT/MD + OCR'd PDFs) in Baloo
+        //   AND merge them with scanned document images from SigLIP2!
+        const bool wantBalooDocs = (req.kind == QLatin1String("document")) && !req.query.isEmpty();
+        const bool wantExact = (req.hybrid && !req.query.isEmpty() && req.kind.isEmpty()) || wantBalooDocs;
         std::future<std::vector<ExactHit>> exactFuture;
 #ifdef HAVE_KF6_BALOO
         if (wantExact) {
             const QString queryCopy = req.query;
             const QString folderCopy = req.folder;
-            exactFuture = std::async(std::launch::async, [queryCopy, folderCopy]() {
+            exactFuture = std::async(std::launch::async, [queryCopy, folderCopy, wantBalooDocs]() {
                 std::vector<ExactHit> out;
                 Baloo::IndexerConfig cfg;
                 const bool balooCoversFolder = cfg.fileIndexingEnabled()
@@ -253,12 +256,19 @@ public:
                     Baloo::Query bq;
                     bq.setSearchString(safeQuery);
                     bq.setLimit(50);
+                    if (wantBalooDocs) {
+                        bq.addType(QStringLiteral("Document"));
+                        bq.addType(QStringLiteral("Spreadsheet"));
+                        bq.addType(QStringLiteral("Presentation"));
+                        bq.addType(QStringLiteral("Text"));
+                    }
                     if (!folderCopy.isEmpty()) {
                         bq.setIncludeFolder(folderCopy);
                     }
                     Baloo::ResultIterator it = bq.exec();
-                    const QString reason = i18nc("@info:tooltip reason why file matched",
-                                                 "Matched by file name or text content");
+                    const QString reason = wantBalooDocs
+                        ? i18nc("@info:tooltip reason why document matched", "Matched document text or file name")
+                        : i18nc("@info:tooltip reason why file matched", "Matched by file name or text content");
                     while (it.next()) {
                         const QString p = it.filePath();
                         if (!p.isEmpty()) {
@@ -266,6 +276,13 @@ public:
                         }
                     }
                 } else if (!folderCopy.isEmpty() && QFileInfo::exists(folderCopy)) {
+                    static const QStringList kDocExts = {
+                        QStringLiteral("pdf"), QStringLiteral("doc"), QStringLiteral("docx"),
+                        QStringLiteral("odt"), QStringLiteral("rtf"), QStringLiteral("txt"),
+                        QStringLiteral("md"), QStringLiteral("xls"), QStringLiteral("xlsx"),
+                        QStringLiteral("ods"), QStringLiteral("csv"), QStringLiteral("ppt"),
+                        QStringLiteral("pptx"), QStringLiteral("odp"),
+                    };
                     const QStringList terms = queryCopy.toLower().split(QLatin1Char(' '), Qt::SkipEmptyParts);
                     QDirIterator dit(folderCopy, QDir::AllEntries | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
                     int visited = 0;
@@ -273,7 +290,11 @@ public:
                     while (dit.hasNext() && visited < 4000 && out.size() < 50) {
                         ++visited;
                         const QString p = dit.next();
-                        const QString nameLower = dit.fileInfo().fileName().toLower();
+                        const QFileInfo dfi = dit.fileInfo();
+                        if (wantBalooDocs && !kDocExts.contains(dfi.suffix().toLower())) {
+                            continue;
+                        }
+                        const QString nameLower = dfi.fileName().toLower();
                         bool matchAll = !terms.isEmpty();
                         for (const QString &t : terms) {
                             if (!nameLower.contains(t)) {
