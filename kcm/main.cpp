@@ -105,8 +105,21 @@ public:
             const qint64 dbBytes = o.value(QStringLiteral("dbSizeBytes")).toInteger();
             m_formattedDbSize = KFormat().formatByteSize(dbBytes);
 
-            const QString vDev = o.value(QStringLiteral("visionDevice")).toString();
-            const QString tDev = o.value(QStringLiteral("textDevice")).toString();
+            auto formatDeviceLabel = [](const QString &raw) -> QString {
+                if (raw.isEmpty()) return {};
+                const auto colon = raw.indexOf(QLatin1Char(':'));
+                if (colon <= 0) return raw;
+                QString backend = raw.left(colon).trimmed();
+                const QString dev = raw.mid(colon + 1).trimmed();
+                if (backend.compare(QLatin1String("openvino"), Qt::CaseInsensitive) == 0) {
+                    backend = QStringLiteral("OpenVINO");
+                } else if (backend.compare(QLatin1String("onnxruntime"), Qt::CaseInsensitive) == 0) {
+                    backend = QStringLiteral("ONNX Runtime");
+                }
+                return dev.isEmpty() ? backend : QStringLiteral("%1 (%2)").arg(backend, dev);
+            };
+            const QString vDev = formatDeviceLabel(o.value(QStringLiteral("visionDevice")).toString());
+            const QString tDev = formatDeviceLabel(o.value(QStringLiteral("textDevice")).toString());
             m_deviceLabel = !vDev.isEmpty() ? vDev : (!tDev.isEmpty() ? tDev : i18nc("@info", "Idle (worker unloaded)"));
 
             const QJsonObject k = o.value(QStringLiteral("kinds")).toObject();
