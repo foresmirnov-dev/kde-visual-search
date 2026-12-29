@@ -43,10 +43,17 @@ struct VideoKeyframe {
     QuantizedEmbedding qemb;
 };
 
+struct SpeechSegment {
+    int timestampSec = 0;
+    QString text;
+};
+
 struct SearchHit {
     PhotoMeta meta;
     float score = 0.0f;
     int matchedTimestampSec = -1; // >= 0 for Video matches
+    bool matchedBySpeech = false;
+    QString matchedSnippet;
 };
 
 struct SearchOptions {
@@ -104,9 +111,17 @@ public:
     bool upsertFloat(const PhotoMeta &meta, const Embedding &emb, const std::string &modelName);
     bool markSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName);
 
-    /// Store a video and its quantized keyframe embeddings in a single SQLite transaction (0 path duplication in RAM).
-    bool upsertVideo(const PhotoMeta &meta, const std::vector<VideoKeyframe> &frames, const std::string &modelName);
+    /// Store a video, its quantized keyframe embeddings, and optional TinyASR timestamped speech segments.
+    bool upsertVideo(const PhotoMeta &meta,
+                     const std::vector<VideoKeyframe> &frames,
+                     const std::string &modelName,
+                     const std::vector<SpeechSegment> &speech = {});
     bool markVideoSkipped(const QString &path, int64_t mtime, int64_t size, const std::string &modelName);
+
+    /// Sub-millisecond SQLite FTS5 search over indexed spoken transcripts in videos (returns exact timestamp + snippet).
+    std::vector<SearchHit> searchVideoSpeech(const QString &query,
+                                             const QString &folderPrefix = {},
+                                             int limit = 40) const;
 
     /// Retroactively classify any rows with kind == Unknown using already-stored embeddings (0 vision inference!).
     std::size_t backfillUnknownKinds(const std::function<PhotoKind(const QuantizedEmbedding &)> &classifier);

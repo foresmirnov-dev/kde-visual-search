@@ -295,7 +295,11 @@ int main(int argc, char **argv)
             vm.kind = PhotoKind::Video;
             const VideoKeyframe kf1{2, QuantizedEmbedding::quantize(*embUi)};
             const VideoKeyframe kf2{5, QuantizedEmbedding::quantize(*embGray)};
-            require(store.upsertVideo(vm, {kf1, kf2}, engine.modelName()), "upsertVideo failed");
+            const std::vector<SpeechSegment> speech = {
+                {14, QStringLiteral("Перед растопкой котла должны быть прекращены ремонтные работы")},
+                {42, QStringLiteral("Запускается система пожарного оповещения на пятом этаже")},
+            };
+            require(store.upsertVideo(vm, {kf1, kf2}, engine.modelName(), speech), "upsertVideo failed");
             require(store.videoCount() == 1 && store.videoFrameCount() == 2, "videoCount/videoFrameCount mismatch");
 
             SearchOptions vidOpts;
@@ -304,7 +308,19 @@ int main(int argc, char **argv)
             const auto vidHits = store.search(*embUi, vidOpts);
             require(vidHits.size() == 1 && vidHits[0].meta.path == testVid && vidHits[0].matchedTimestampSec == 2,
                     "Video keyframe search or best timestamp mismatch");
-            std::cout << "[11] Video keyframe extraction (libavformat), VectorStore storage & timestamp search passed\n";
+
+            // [12] Verify SQLite FTS5 speech-in-video search (exact timestamp + quote snippet + hybrid merge)
+            const auto speechHits = store.searchVideoSpeech(QStringLiteral("растопк котл"), QString(), 10);
+            require(speechHits.size() == 1 && speechHits[0].meta.path == testVid
+                        && speechHits[0].matchedBySpeech && speechHits[0].matchedTimestampSec == 14
+                        && speechHits[0].matchedSnippet.contains(QStringLiteral("котла")),
+                    "FTS5 speech-in-video search mismatch");
+
+            const auto hybridVidHits = runVisualSearch(engine, store, QStringLiteral("type:video пожарного оповещения"), 10, 0.08f, &err);
+            require(!hybridVidHits.empty() && hybridVidHits[0].meta.path == testVid
+                        && hybridVidHits[0].matchedBySpeech && hybridVidHits[0].matchedTimestampSec == 42,
+                    "Hybrid runVisualSearch video speech merge failed");
+            std::cout << "[11-12] Video keyframes + TinyASR FTS5 speech search (timestamp + quote) passed\n";
         }
     }
 

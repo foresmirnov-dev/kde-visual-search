@@ -662,7 +662,17 @@ void SearchService::indexingLoop(ScanSettings settings)
                                 kfs.push_back(VideoKeyframe{fo.value(QStringLiteral("t")).toInt(0), qe});
                             }
                         }
-                        if (!kfs.empty()) {
+                        std::vector<SpeechSegment> speechSegs;
+                        const QJsonArray sArr = obj.value(QStringLiteral("speech")).toArray();
+                        speechSegs.reserve(static_cast<std::size_t>(sArr.size()));
+                        for (const QJsonValue &sv : sArr) {
+                            const QJsonObject so = sv.toObject();
+                            const QString stxt = so.value(QStringLiteral("text")).toString().simplified();
+                            if (!stxt.isEmpty()) {
+                                speechSegs.push_back(SpeechSegment{so.value(QStringLiteral("t")).toInt(0), stxt});
+                            }
+                        }
+                        if (!kfs.empty() || !speechSegs.empty()) {
                             const QString vDev = obj.value(QStringLiteral("visionDevice")).toString();
                             if (!vDev.isEmpty()) {
                                 std::lock_guard<std::mutex> lk(m_metaMutex);
@@ -677,7 +687,7 @@ void SearchService::indexingLoop(ScanSettings settings)
                             vm.durationSec = obj.value(QStringLiteral("durationSec")).toInt(0);
                             vm.kind = PhotoKind::Video;
                             vm.hash = obj.value(QStringLiteral("hash")).toString();
-                            m_store.upsertVideo(vm, kfs, m_engine.modelName());
+                            m_store.upsertVideo(vm, kfs, m_engine.modelName(), speechSegs);
                         } else {
                             m_store.markVideoSkipped(vf.path, vf.mtime, vf.size, m_engine.modelName());
                         }
@@ -773,6 +783,12 @@ QString SearchService::SearchInFolderJson(const QString &query,
             o.insert(QStringLiteral("size"), static_cast<qint64>(h.meta.size));
             if (h.matchedTimestampSec >= 0) {
                 o.insert(QStringLiteral("timestampSec"), h.matchedTimestampSec);
+            }
+            if (h.matchedBySpeech) {
+                o.insert(QStringLiteral("matchSource"), QStringLiteral("speech"));
+                if (!h.matchedSnippet.isEmpty()) {
+                    o.insert(QStringLiteral("snippet"), h.matchedSnippet);
+                }
             }
             if (h.meta.durationSec > 0) {
                 o.insert(QStringLiteral("durationSec"), h.meta.durationSec);

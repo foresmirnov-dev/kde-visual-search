@@ -98,12 +98,29 @@ QString formatTimestamp(int totalSec)
         .arg(secs, 2, 10, QLatin1Char('0'));
 }
 
-QString localizedKindReason(const QString &kind, int timestampSec)
+QString localizedKindReason(const QString &kind,
+                            int timestampSec,
+                            const QString &matchSource,
+                            const QString &snippet)
 {
     if (kind == QLatin1String("video")) {
+        if (matchSource == QLatin1String("speech")) {
+            if (!snippet.isEmpty() && timestampSec >= 0) {
+                return i18nc("@info:tooltip reason why video matched by spoken words with timestamp and quote",
+                             "Matched in video speech · %1 — “%2”",
+                             formatTimestamp(timestampSec),
+                             snippet);
+            }
+            if (timestampSec >= 0) {
+                return i18nc("@info:tooltip reason why video matched by speech with timestamp",
+                             "Matched in video speech · %1",
+                             formatTimestamp(timestampSec));
+            }
+            return i18nc("@info:tooltip reason why video matched by speech", "Matched in video speech");
+        }
         if (timestampSec >= 0) {
-            return i18nc("@info:tooltip reason why video matched with timestamp",
-                         "Matched in video · %1",
+            return i18nc("@info:tooltip reason why video matched visually with timestamp",
+                         "Matched in video frame · %1",
                          formatTimestamp(timestampSec));
         }
         return i18nc("@info:tooltip reason why video matched", "Matched in video");
@@ -337,7 +354,10 @@ public:
             const int tsSec = obj.contains(QStringLiteral("timestampSec"))
                 ? obj.value(QStringLiteral("timestampSec")).toInt(-1)
                 : -1;
-            entries.append(createFileEntry(fi, makeUniqueName(fi), localizedKindReason(kind, tsSec), nextRank++, mimeDb));
+            const QString matchSource = obj.value(QStringLiteral("matchSource")).toString();
+            const QString snippet = obj.value(QStringLiteral("snippet")).toString();
+            entries.append(createFileEntry(
+                fi, makeUniqueName(fi), localizedKindReason(kind, tsSec, matchSource, snippet), nextRank++, mimeDb));
         }
 
         listEntries(entries);

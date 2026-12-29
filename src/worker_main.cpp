@@ -33,10 +33,18 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
+#endif
+
+#ifdef HAVE_TINYASR
+#include <tinyasr.h>
+#include <tinylid.h>
+#include <QLocale>
 #endif
 
 using namespace KdeVisualSearch;
@@ -317,6 +325,328 @@ bool extractVideoKeyframes(const QString &path,
     cleanup();
     return !outFrames.empty();
 }
+
+#ifdef HAVE_TINYASR
+struct SpeechChunk {
+    int timestampSec = 0;
+    QString text;
+};
+
+class TinyAsrRuntime
+{
+public:
+    ~TinyAsrRuntime() { release(); }
+
+    void release()
+    {
+        if (m_lid) {
+            tinylid_free(m_lid);
+            m_lid = nullptr;
+        }
+        if (m_models) {
+            tinyasr_free(m_models);
+            m_models = nullptr;
+        }
+    }
+
+    bool ensureLoaded()
+    {
+        if (m_models) return true;
+        if (m_attempted) return false;
+        m_attempted = true;
+
+        const std::filesystem::path dir = KdeInference::Engine::sharedModelsRoot() / "speech" / "tinyasr";
+        const std::filesystem::path vadPath = dir / "silero_vad.onnx";
+        if (!std::filesystem::exists(vadPath)) return false;
+
+        // Pick first installed *.tzf model (prefer en-ru-uk.tzf if present).
+        std::filesystem::path asrPath = dir / "en-ru-uk.tzf";
+        if (!std::filesystem::exists(asrPath)) {
+            std::error_code ec;
+            for (const auto &ent : std::filesystem::directory_iterator(dir, ec)) {
+                if (ent.is_regular_file() && ent.path().extension() == ".tzf") {
+                    asrPath = ent.path();
+                    break;
+                }
+            }
+        }
+        if (!std::filesystem::exists(asrPath)) return false;
+
+        char err[512] = {};
+        m_models = tinyasr_load_file(asrPath.c_str(), vadPath.c_str(), err, sizeof(err));
+        if (!m_models) return false;
+
+        tinyasr_set_threads(m_models, 4);
+
+        const uint32_t lc = tinyasr_lang_count(m_models);
+        for (uint32_t i = 0; i < lc; ++i) {
+            if (const char *code = tinyasr_lang(m_models, i)) {
+                if (!m_langList.empty()) m_langList.push_back(',');
+                m_langList += code;
+                m_langs.emplace_back(code);
+            }
+        }
+
+        // Optional tinylid + Silero VAD for automatic language detection (en/ru/uk) and silence skip.
+        const std::filesystem::path lidPath = dir / "tinylid.bin";
+        if (std::filesystem::exists(lidPath)) {
+            auto readBytes = [](const std::filesystem::path &p) -> std::vector<uint8_t> {
+                std::ifstream f(p, std::ios::binary | std::ios::ate);
+                if (!f.is_open()) return {};
+                const auto sz = f.tellg();
+                if (sz <= 0 || sz > 32 * 1024 * 1024) return {};
+                std::vector<uint8_t> buf(static_cast<std::size_t>(sz));
+                f.seekg(0);
+                f.read(reinterpret_cast<char *>(buf.data()), sz);
+                return buf;
+            };
+            const auto lidBytes = readBytes(lidPath);
+            if (!lidBytes.empty()) {
+                m_lid = tinylid_load(lidBytes.data(), lidBytes.size());
+                if (m_lid) {
+                    tinylid_set_threads(m_lid, 2);
+                    const auto vadBytes = readBytes(vadPath);
+                    if (!vadBytes.empty()) {
+                        tinylid_set_vad(m_lid, vadBytes.data(), vadBytes.size());
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool transcribeVideo(const QString &path, std::vector<SpeechChunk> &outChunks)
+    {
+        outChunks.clear();
+        if (!ensureLoaded() || m_langs.empty()) return false;
+
+        av_log_set_level(AV_LOG_QUIET);
+        AVFormatContext *fmtCtx = nullptr;
+        const QByteArray pathUtf8 = path.toUtf8();
+        if (avformat_open_input(&fmtCtx, pathUtf8.constData(), nullptr, nullptr) < 0 || !fmtCtx) {
+            return false;
+        }
+
+        AVCodecContext *codecCtx = nullptr;
+        SwrContext *swrCtx = nullptr;
+        AVFrame *frame = nullptr;
+        AVPacket *pkt = nullptr;
+        tinyasr_file *asrFile = nullptr;
+
+        auto cleanup = [&]() {
+            if (asrFile) tinyasr_file_free(asrFile);
+            if (swrCtx) swr_free(&swrCtx);
+            if (frame) av_frame_free(&frame);
+            if (pkt) av_packet_free(&pkt);
+            if (codecCtx) avcodec_free_context(&codecCtx);
+            if (fmtCtx) avformat_close_input(&fmtCtx);
+        };
+
+        if (avformat_find_stream_info(fmtCtx, nullptr) < 0) {
+            cleanup();
+            return false;
+        }
+        const AVCodec *codec = nullptr;
+        const int streamIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+        if (streamIdx < 0 || !codec) {
+            cleanup();
+            return false;
+        }
+
+        codecCtx = avcodec_alloc_context3(codec);
+        if (!codecCtx || avcodec_parameters_to_context(codecCtx, fmtCtx->streams[streamIdx]->codecpar) < 0
+            || avcodec_open2(codecCtx, codec, nullptr) < 0) {
+            cleanup();
+            return false;
+        }
+
+        AVChannelLayout outLayout{};
+        av_channel_layout_default(&outLayout, 1);
+        if (swr_alloc_set_opts2(&swrCtx,
+                                &outLayout, AV_SAMPLE_FMT_FLT, 16000,
+                                &codecCtx->ch_layout, codecCtx->sample_fmt, codecCtx->sample_rate,
+                                0, nullptr) < 0
+            || !swrCtx || swr_init(swrCtx) < 0) {
+            av_channel_layout_uninit(&outLayout);
+            cleanup();
+            return false;
+        }
+        av_channel_layout_uninit(&outLayout);
+
+        frame = av_frame_alloc();
+        pkt = av_packet_alloc();
+        if (!frame || !pkt) {
+            cleanup();
+            return false;
+        }
+
+        // Accumulate speech segments in ~15-second buckets for precise Dolphin timestamp jump points!
+        int curBucketStart = -1;
+        QString curBucketText;
+        auto flushBucket = [&]() {
+            const QString clean = curBucketText.simplified();
+            if (!clean.isEmpty() && curBucketStart >= 0) {
+                outChunks.push_back(SpeechChunk{curBucketStart, clean});
+            }
+            curBucketStart = -1;
+            curBucketText.clear();
+        };
+
+        auto consumeAsrJson = [&](const char *js) {
+            if (!js || !*js) return;
+            const QJsonArray arr = QJsonDocument::fromJson(QByteArray(js)).array();
+            for (const QJsonValue &v : arr) {
+                const QJsonObject w = v.toObject();
+                const QString txt = w.value(QStringLiteral("text")).toString();
+                if (txt.isEmpty() || txt == QLatin1String("\n") || txt == QLatin1String("\n\n")) continue;
+                const int wStart = std::max(0, static_cast<int>(std::floor(w.value(QStringLiteral("start")).toDouble(0.0))));
+                const bool join = w.value(QStringLiteral("join")).toBool(false);
+                if (curBucketStart < 0) {
+                    curBucketStart = wStart;
+                } else if (wStart - curBucketStart >= 15 && !join && curBucketText.size() >= 24) {
+                    flushBucket();
+                    curBucketStart = wStart;
+                }
+                if (!curBucketText.isEmpty() && !join) {
+                    curBucketText.append(QLatin1Char(' '));
+                }
+                curBucketText.append(txt);
+            }
+        };
+
+        // Stream first ~35 seconds into a small probe buffer for automatic language detection (tinylid + VAD),
+        // then stream remaining audio directly in 10-second chunks (~640 KB RAM!).
+        constexpr std::size_t kProbeSamples = 16000 * 35;
+        constexpr std::size_t kMaxSamples = 16000ULL * 1800ULL; // Cap at 30 minutes per video
+        constexpr std::size_t kChunkSamples = 16000 * 10;
+
+        std::vector<float> pcmBuf;
+        pcmBuf.reserve(kProbeSamples);
+        std::size_t totalSamples = 0;
+        bool asrStarted = false;
+        bool noSpeechDetected = false;
+
+        auto startAsrWithBuffer = [&]() -> bool {
+            if (asrStarted) return true;
+            asrStarted = true;
+            std::string chosenLang;
+            if (m_lid && !pcmBuf.empty()) {
+                char langBuf[32] = {};
+                float prob = 0.0f;
+                const int32_t det = tinylid_detect(m_lid, pcmBuf.data(), pcmBuf.size(),
+                                                   m_langList.c_str(), langBuf, sizeof(langBuf), &prob);
+                if (det == 0) {
+                    // Silero VAD confirmed pure music/silence in the first 35s -> skip ASR cleanly!
+                    noSpeechDetected = true;
+                    return false;
+                }
+                if (det == 1 && langBuf[0] != '\0') {
+                    chosenLang = langBuf;
+                }
+            }
+            if (chosenLang.empty()) {
+                const QString sysLang = QLocale::system().name().left(2).toLower();
+                const std::string sysUtf8 = sysLang.toStdString();
+                if (std::find(m_langs.begin(), m_langs.end(), sysUtf8) != m_langs.end()) {
+                    chosenLang = sysUtf8;
+                } else {
+                    chosenLang = m_langs.front();
+                }
+            }
+
+            char err[512] = {};
+            asrFile = tinyasr_file_new(m_models, chosenLang.c_str(), 1 /* greedy fast */, err, sizeof(err));
+            if (!asrFile) return false;
+
+            // Context biasing from human-readable filename stem (boosts technical terms!).
+            QString stem = QFileInfo(path).completeBaseName();
+            stem.replace(QLatin1Char('_'), QLatin1Char(' '));
+            stem.replace(QLatin1Char('-'), QLatin1Char(' '));
+            const QByteArray stemUtf8 = stem.toUtf8();
+            if (!stemUtf8.isEmpty()) {
+                tinyasr_file_set_context(asrFile, stemUtf8.constData(), nullptr, nullptr, 1.2f);
+            }
+
+            for (std::size_t off = 0; off < pcmBuf.size(); off += kChunkSamples) {
+                const std::size_t sz = std::min(kChunkSamples, pcmBuf.size() - off);
+                tinyasr_file_push(asrFile, pcmBuf.data() + off, sz);
+                while (const char *js = tinyasr_file_next(asrFile)) {
+                    consumeAsrJson(js);
+                }
+            }
+            pcmBuf.clear();
+            return true;
+        };
+
+        std::vector<float> tmpOut;
+        auto pushFrameAudio = [&](const AVFrame *f) {
+            const int dstNb = static_cast<int>(av_rescale_rnd(
+                swr_get_delay(swrCtx, codecCtx->sample_rate) + f->nb_samples,
+                16000, codecCtx->sample_rate, AV_ROUND_UP));
+            if (dstNb <= 0) return;
+            tmpOut.resize(static_cast<std::size_t>(dstNb));
+            uint8_t *outPlanes[1] = {reinterpret_cast<uint8_t *>(tmpOut.data())};
+            const int got = swr_convert(swrCtx, outPlanes, dstNb,
+                                        const_cast<const uint8_t **>(f->extended_data), f->nb_samples);
+            if (got <= 0) return;
+            totalSamples += static_cast<std::size_t>(got);
+            pcmBuf.insert(pcmBuf.end(), tmpOut.begin(), tmpOut.begin() + got);
+
+            if (!asrStarted && pcmBuf.size() >= kProbeSamples) {
+                startAsrWithBuffer();
+            } else if (asrStarted && asrFile && pcmBuf.size() >= kChunkSamples) {
+                tinyasr_file_push(asrFile, pcmBuf.data(), pcmBuf.size());
+                pcmBuf.clear();
+                while (const char *js = tinyasr_file_next(asrFile)) {
+                    consumeAsrJson(js);
+                }
+            }
+        };
+
+        while (totalSamples < kMaxSamples && !noSpeechDetected && av_read_frame(fmtCtx, pkt) >= 0) {
+            if (pkt->stream_index != streamIdx) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            if (avcodec_send_packet(codecCtx, pkt) >= 0) {
+                while (avcodec_receive_frame(codecCtx, frame) == 0) {
+                    pushFrameAudio(frame);
+                    av_frame_unref(frame);
+                    if (totalSamples >= kMaxSamples || noSpeechDetected) break;
+                }
+            }
+            av_packet_unref(pkt);
+        }
+
+        if (!noSpeechDetected) {
+            if (!asrStarted) {
+                startAsrWithBuffer();
+            }
+            if (asrFile) {
+                if (!pcmBuf.empty()) {
+                    tinyasr_file_push(asrFile, pcmBuf.data(), pcmBuf.size());
+                    pcmBuf.clear();
+                }
+                tinyasr_file_finish(asrFile);
+                while (const char *js = tinyasr_file_next(asrFile)) {
+                    consumeAsrJson(js);
+                }
+            }
+            flushBucket();
+        }
+
+        cleanup();
+        return !outChunks.empty();
+    }
+
+private:
+    bool m_attempted = false;
+    tinyasr_models *m_models = nullptr;
+    TinylidModel *m_lid = nullptr;
+    std::string m_langList;
+    std::vector<std::string> m_langs;
+};
+#endif
 #endif
 } // namespace
 
@@ -343,6 +673,9 @@ int main(int argc, char **argv)
 
     const int minSidePx = 128;
     SiglipEngine engine;
+#if defined(HAVE_FFMPEG) && defined(HAVE_TINYASR)
+    TinyAsrRuntime asrRuntime;
+#endif
 
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -357,6 +690,7 @@ int main(int argc, char **argv)
         QString providedHash;
         int64_t providedMtime = -1;
         int64_t providedSize = -1;
+        bool enableAsr = true;
 
         if (!line.empty() && line.front() == '{') {
             const QJsonObject reqObj = QJsonDocument::fromJson(QByteArray(line.data(), static_cast<qsizetype>(line.size()))).object();
@@ -369,6 +703,7 @@ int main(int argc, char **argv)
             providedHash = reqObj.value(QStringLiteral("hash")).toString();
             if (reqObj.contains(QStringLiteral("mtime"))) providedMtime = reqObj.value(QStringLiteral("mtime")).toInteger(-1);
             if (reqObj.contains(QStringLiteral("size"))) providedSize = reqObj.value(QStringLiteral("size")).toInteger(-1);
+            enableAsr = reqObj.value(QStringLiteral("asr")).toBool(true);
         } else {
             path = QString::fromUtf8(line.data(), static_cast<qsizetype>(line.size()));
         }
@@ -423,10 +758,25 @@ int main(int argc, char **argv)
                 framesArr.append(fo);
             }
 
-            if (framesArr.isEmpty()) {
+            QJsonArray speechArr;
+#ifdef HAVE_TINYASR
+            if (enableAsr) {
+                std::vector<SpeechChunk> chunks;
+                if (asrRuntime.transcribeVideo(path, chunks)) {
+                    for (const auto &sc : chunks) {
+                        QJsonObject so;
+                        so.insert(QStringLiteral("t"), sc.timestampSec);
+                        so.insert(QStringLiteral("text"), sc.text);
+                        speechArr.append(so);
+                    }
+                }
+            }
+#endif
+
+            if (framesArr.isEmpty() && speechArr.isEmpty()) {
                 res.insert(QStringLiteral("ok"), false);
                 res.insert(QStringLiteral("skip"), true);
-                res.insert(QStringLiteral("error"), QStringLiteral("Failed to encode any video keyframe"));
+                res.insert(QStringLiteral("error"), QStringLiteral("Failed to encode any video keyframe or speech"));
                 emitJson(protoOut, res);
                 continue;
             }
@@ -437,6 +787,9 @@ int main(int argc, char **argv)
             res.insert(QStringLiteral("durationSec"), durSec);
             res.insert(QStringLiteral("hash"), providedHash.isEmpty() ? computeFastFileHash(path, fsize) : providedHash);
             res.insert(QStringLiteral("frames"), framesArr);
+            if (!speechArr.isEmpty()) {
+                res.insert(QStringLiteral("speech"), speechArr);
+            }
             res.insert(QStringLiteral("visionDevice"), QString::fromStdString(engine.visionDevice()));
             res.insert(QStringLiteral("rssMb"), currentRssMb());
             emitJson(protoOut, res);
