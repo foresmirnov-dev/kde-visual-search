@@ -1231,7 +1231,9 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
     const QByteArray ftsUtf8 = ftsExpr.toUtf8();
 
     const char *sql = R"SQL(
-        SELECT vs.path, vs.timestamp_sec, vs.text, bm25(video_speech_fts) AS rank_score
+        SELECT vs.path, vs.timestamp_sec,
+               snippet(video_speech_fts, 0, '', '', '…', 14) AS matched_quote,
+               bm25(video_speech_fts) AS rank_score
         FROM video_speech_fts
         JOIN video_speech vs ON vs.id = video_speech_fts.rowid
         WHERE video_speech_fts MATCH ?1
@@ -1248,6 +1250,7 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
 
     std::vector<SearchHit> hits;
     std::unordered_set<std::string> seenVideos;
+    std::unordered_set<std::string> seenStems;
     while (sqlite3_step(stmt) == SQLITE_ROW && static_cast<int>(hits.size()) < limit) {
         const auto *pathTxt = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
         if (!pathTxt) continue;
@@ -1258,6 +1261,13 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
         if (vit == m_videoPathToIdx.end()) continue;
         const PhotoMeta &vm = m_videos[vit->second];
         if (!normFolder.isEmpty() && !vm.path.startsWith(normFolder)) continue;
+
+        // Collapse duplicate copies of the same video (`foo.mp4` vs `foo-raw.mp4` or same basename in sibling folders).
+        QString base = QFileInfo(vm.path).completeBaseName().toLower();
+        if (base.endsWith(QLatin1String("-raw")) || base.endsWith(QLatin1String("_raw"))) {
+            base.chop(4);
+        }
+        if (!seenStems.insert(base.toUtf8().toStdString()).second) continue;
 
         const int tsSec = std::max(0, sqlite3_column_int(stmt, 1));
         QString snippet;

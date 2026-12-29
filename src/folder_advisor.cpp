@@ -464,9 +464,16 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
             for (const auto &pe : pendingFiles) {
                 const std::string stemLower(stemOf(pe.lower));
                 if (pe.isVideo) {
-                    if (!siblingReadyVideoStems.empty() && siblingReadyVideoStems.count(stemLower) > 0) {
-                        ++report.skippedRawDuplicates;
-                        continue;
+                    if (!siblingReadyVideoStems.empty()) {
+                        std::string strippedStem = stemLower;
+                        if (strippedStem.ends_with("-raw") || strippedStem.ends_with("_raw")) {
+                            strippedStem.resize(strippedStem.size() - 4);
+                        }
+                        if (siblingReadyVideoStems.count(stemLower) > 0
+                            || siblingReadyVideoStems.count(strippedStem) > 0) {
+                            ++report.skippedRawDuplicates;
+                            continue;
+                        }
                     }
                 } else {
                     if (!siblingWebpStems.empty() && siblingWebpStems.count(stemLower) > 0) {
