@@ -4,6 +4,7 @@
 */
 
 #include "search_service.h"
+#include "exif_classifier.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -402,12 +403,15 @@ void SearchService::indexingLoop(ScanSettings settings)
             qCInfo(KDE_VISUAL_SEARCH) << "Compacted" << compacted << "legacy float32 embeddings to int8 (4x smaller)";
         }
 
-        // 5. Retroactively classify any rows with kind == Unknown (0 vision inference!).
+        // 5. Retroactively classify any rows with kind == Unknown (0 vision inference!)
+        //    and refine with EXIF/XMP/folder metadata so camera photos & screenshots are exact.
         const std::size_t classified = m_store.backfillUnknownKinds([this](const QuantizedEmbedding &q) {
             return m_engine.classifyQuantized(q);
         });
         if (classified > 0) {
-            qCInfo(KDE_VISUAL_SEARCH) << "Classified visual kind for" << classified << "cached images";
+            const std::size_t refined = m_store.refineKindsByMetadata(&classifyImageByMetadata);
+            qCInfo(KDE_VISUAL_SEARCH) << "Classified visual kind for" << classified
+                                      << "cached images (metadata refined:" << refined << ")";
         }
 
         std::unordered_set<std::string> topLevelDirs;

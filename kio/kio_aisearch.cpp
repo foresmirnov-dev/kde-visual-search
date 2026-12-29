@@ -315,7 +315,7 @@ public:
         QString visualQuery = req.query;
         if (!req.kind.isEmpty() && req.kind != QLatin1String("any")) {
             if (!visualQuery.contains(QLatin1String("type:"), Qt::CaseInsensitive)
-                && !visualQuery.contains(QLatin1String("тип:"), Qt::CaseInsensitive)) {
+                && !visualQuery.contains(QStringLiteral("тип:"), Qt::CaseInsensitive)) {
                 visualQuery = QStringLiteral("type:%1 %2").arg(req.kind, visualQuery).trimmed();
             }
         }
@@ -330,16 +330,24 @@ public:
         bool visualServiceOk = false;
         if (iface.isValid()) {
             visualServiceOk = true;
-            // Tight confidence floor cuts off weak long tails.
-            // Video max-pools over up to 12 frames per file (~11k frames), so visual frame floor is 0.112
-            // (while TinyASR spoken-word matches score 0.55..0.95 and always come through!).
-            double minScore = 0.082;
+            // Calibrated confidence floors per media category cut off weak long tails.
+            // Video max-pools over up to 12 frames per file, so its visual floor is higher
+            // (while TinyASR spoken-word matches score 0.50..0.95 and always come through).
+            double minScore = 0.095;
+            int maxVisual = 80;
             if (req.hybrid && req.kind.isEmpty()) {
                 minScore = 0.095;
+                maxVisual = 30;
+            } else if (req.kind == QLatin1String("photo")) {
+                minScore = 0.098;
+            } else if (req.kind == QLatin1String("screenshot")) {
+                minScore = 0.095;
             } else if (req.kind == QLatin1String("video")) {
-                minScore = 0.112;
+                minScore = 0.115;
+            } else if (req.kind == QLatin1String("document")) {
+                minScore = 0.098;
+                maxVisual = 30;
             }
-            const int maxVisual = (req.hybrid && req.kind.isEmpty()) ? 30 : 80;
             const QDBusReply<QString> reply = iface.call(
                 QStringLiteral("SearchInFolderJson"), visualQuery, req.folder, maxVisual, minScore);
             if (reply.isValid()) {

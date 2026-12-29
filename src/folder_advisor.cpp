@@ -464,6 +464,21 @@ AdvisorReport scanAndAdvise(const ScanSettings &settings)
             for (const auto &pe : pendingFiles) {
                 const std::string stemLower(stemOf(pe.lower));
                 if (pe.isVideo) {
+                    // Skip yt-dlp intermediate stream fragments like `video.raw.f605.mp4` or `clip.f251.webm`.
+                    const auto lastDot = stemLower.rfind('.');
+                    if (lastDot != std::string::npos && lastDot + 2 < stemLower.size() && stemLower[lastDot + 1] == 'f') {
+                        bool allDigits = true;
+                        for (std::size_t k = lastDot + 2; k < stemLower.size(); ++k) {
+                            if (stemLower[k] < '0' || stemLower[k] > '9') {
+                                allDigits = false;
+                                break;
+                            }
+                        }
+                        if (allDigits) {
+                            ++report.skippedRawDuplicates;
+                            continue;
+                        }
+                    }
                     if (!siblingReadyVideoStems.empty()) {
                         std::string strippedStem = stemLower;
                         if (strippedStem.ends_with("-raw") || strippedStem.ends_with("_raw")) {

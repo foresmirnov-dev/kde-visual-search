@@ -5,6 +5,7 @@
 
 #include "exif_classifier.h"
 
+#include <QDir>
 #include <QFileInfo>
 
 #include <mutex>
@@ -38,8 +39,36 @@ bool isScreenshotFileName(const QString &fileNameLower)
 {
     return fileNameLower.startsWith(QLatin1String("screenshot"))
         || fileNameLower.startsWith(QLatin1String("screen shot"))
-        || fileNameLower.startsWith(QLatin1String("снимок экрана"))
-        || fileNameLower.startsWith(QLatin1String("скриншот"));
+        || fileNameLower.startsWith(QLatin1String("screen capture"))
+        || fileNameLower.startsWith(QStringLiteral("снимок экрана"))
+        || fileNameLower.startsWith(QStringLiteral("скриншот"))
+        || fileNameLower.startsWith(QLatin1String("bildschirmfoto"))
+        || fileNameLower.startsWith(QLatin1String("bildschirmaufnahme"))
+        || fileNameLower.startsWith(QStringLiteral("capture d'écran"))
+        || fileNameLower.startsWith(QStringLiteral("capture d’écran"))
+        || fileNameLower.startsWith(QLatin1String("capture d'ecran"))
+        || fileNameLower.startsWith(QLatin1String("zrzut ekranu"))
+        || fileNameLower.startsWith(QLatin1String("captura de pantalla"))
+        || fileNameLower.startsWith(QLatin1String("captura de tela"))
+        || fileNameLower.startsWith(QStringLiteral("captura de ecrã"))
+        || fileNameLower.startsWith(QLatin1String("schermata"))
+        || fileNameLower.startsWith(QStringLiteral("スクリーンショット"))
+        || fileNameLower.startsWith(QStringLiteral("截屏"))
+        || fileNameLower.startsWith(QStringLiteral("截图"))
+        || fileNameLower.startsWith(QStringLiteral("스크린샷"));
+}
+
+bool isScreenshotParentDir(const QFileInfo &fi)
+{
+    const QString parentLower = fi.dir().dirName().toLower();
+    return parentLower == QLatin1String("screenshots")
+        || parentLower.startsWith(QLatin1String("screenshots_"))
+        || parentLower.startsWith(QLatin1String("screenshots-"))
+        || parentLower == QStringLiteral("снимки экрана")
+        || parentLower == QStringLiteral("скриншоты")
+        || parentLower == QLatin1String("bildschirmfotos")
+        || parentLower == QLatin1String("capturas de pantalla")
+        || parentLower == QLatin1String("zrzuty ekranu");
 }
 } // namespace
 
@@ -48,7 +77,7 @@ std::optional<PhotoKind> classifyImageByMetadata(const QString &filePath) noexce
     try {
         const QFileInfo fi(filePath);
         const QString fnameLower = fi.fileName().toLower();
-        if (isScreenshotFileName(fnameLower)) {
+        if (isScreenshotFileName(fnameLower) || isScreenshotParentDir(fi)) {
             return PhotoKind::Screenshot;
         }
 

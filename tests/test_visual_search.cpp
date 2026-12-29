@@ -320,9 +320,99 @@ int main(int argc, char **argv)
             require(!hybridVidHits.empty() && hybridVidHits[0].meta.path == testVid
                         && hybridVidHits[0].matchedBySpeech && hybridVidHits[0].matchedTimestampSec == 42,
                     "Hybrid runVisualSearch video speech merge failed");
-            std::cout << "[11-12] Video keyframes + TinyASR FTS5 speech search (timestamp + quote) passed\n";
+
+            // [13] Verify video deduplication (by hash and by stem + close duration) across visual & hybrid search
+            const QString dirV1 = tmp.filePath(QStringLiteral("vid_a"));
+            const QString dirV2 = tmp.filePath(QStringLiteral("vid_b"));
+            const QString dirV3 = tmp.filePath(QStringLiteral("vid_c"));
+            QDir().mkpath(dirV1);
+            QDir().mkpath(dirV2);
+            QDir().mkpath(dirV3);
+
+            PhotoMeta vmCopySameHash = vm;
+            vmCopySameHash.path = dirV1 + QStringLiteral("/renamed_copy.mp4");
+            vmCopySameHash.hash = QStringLiteral("deadbeef00112233");
+            PhotoMeta vmOrigHash = vm;
+            vmOrigHash.path = dirV2 + QStringLiteral("/clip_demo.mp4");
+            vmOrigHash.hash = QStringLiteral("deadbeef00112233");
+            vmOrigHash.durationSec = 133;
+            PhotoMeta vmReencodedSameStem = vm;
+            vmReencodedSameStem.path = dirV3 + QStringLiteral("/clip_demo.mp4");
+            vmReencodedSameStem.hash = QStringLiteral("cafebabe44556677");
+            vmReencodedSameStem.durationSec = 118; // Trimmed version (~11% shorter) of clip_demo.mp4
+
+            PhotoMeta vmShort1 = vm;
+            vmShort1.path = dirV1 + QStringLiteral("/v1.mp4");
+            vmShort1.hash = QStringLiteral("aaaa1111");
+            vmShort1.durationSec = 15;
+            PhotoMeta vmShort2 = vm;
+            vmShort2.path = dirV2 + QStringLiteral("/v1.mp4");
+            vmShort2.hash = QStringLiteral("bbbb2222");
+            vmShort2.durationSec = 180;
+
+            require(store.upsertVideo(vmOrigHash, {kf1}, engine.modelName(), speech), "upsert vmOrigHash");
+            require(store.upsertVideo(vmCopySameHash, {kf1}, engine.modelName(), {}), "upsert vmCopySameHash");
+            require(store.upsertVideo(vmReencodedSameStem, {kf1}, engine.modelName(), {}), "upsert vmReencodedSameStem");
+            require(store.upsertVideo(vmShort1, {kf1}, engine.modelName(), {}), "upsert vmShort1");
+            require(store.upsertVideo(vmShort2, {kf1}, engine.modelName(), {}), "upsert vmShort2");
+
+            SearchOptions dedupVidOpts;
+            dedupVidOpts.kindFilter = PhotoKind::Video;
+            dedupVidOpts.floorScore = 0.5f;
+            dedupVidOpts.collapseNearDuplicates = true;
+            const auto dedupVidHits = store.search(*embUi, dedupVidOpts);
+            int clipDemoCount = 0;
+            int hashDupCount = 0;
+            int distinctShortCount = 0;
+            for (const auto &h : dedupVidHits) {
+                const QString base = QFileInfo(h.meta.path).completeBaseName();
+                if (base == QLatin1String("clip_demo")) ++clipDemoCount;
+                if (h.meta.hash == QLatin1String("deadbeef00112233")) ++hashDupCount;
+                if (base == QLatin1String("v1")) ++distinctShortCount;
+            }
+            require(clipDemoCount <= 1, "Expected re-encoded/trimmed same-stem video duplicate to collapse");
+            require(hashDupCount <= 1, "Expected same-hash renamed video duplicate to collapse");
+            require(distinctShortCount == 2, "Expected unrelated short-named videos with very different durations to remain distinct");
+
+            const auto hybridDedup = runVisualSearch(engine, store, QStringLiteral("type:video пожарного оповещения"), 10, 0.08f, &err);
+            int hybridClipDemo = 0;
+            for (const auto &h : hybridDedup) {
+                if (QFileInfo(h.meta.path).completeBaseName() == QLatin1String("clip_demo")) ++hybridClipDemo;
+            }
+            require(hybridClipDemo <= 1, "Expected hybrid speech+visual video merge to collapse duplicate stems");
+            std::cout << "[11-13] Video keyframes, TinyASR FTS5 speech search & hash/stem video dedup passed\n";
         }
     }
+
+    // [14] Verify multilingual screenshot detection, Russian type: filters, and non-visual gibberish filtering
+    for (const QString &name : {
+             QStringLiteral("Снимок экрана 2026-12-29_00-05.png"),
+             QStringLiteral("Bildschirmfoto 2026-12-27_14-10.png"),
+             QStringLiteral("Capture d'écran 2026-12-26_11-00.png"),
+             QStringLiteral("Zrzut ekranu 2026-12-25.png"),
+         }) {
+        const QString p = tmp.filePath(name);
+        saveDummy(p, Qt::gray);
+        require(classifyImageByMetadata(p) == PhotoKind::Screenshot,
+                "International screenshot name detection failed for " + name.toStdString());
+    }
+    {
+        const ParsedVisualQuery pqRu = parseVisualQuery(QStringLiteral("тип:фото храм"));
+        require(pqRu.kindFilter == PhotoKind::Photo && pqRu.positiveText == QStringLiteral("храм"),
+                "Russian тип:фото filter parsing failed");
+        const ParsedVisualQuery pqVid = parseVisualQuery(QStringLiteral("тип:видео сварка"));
+        require(pqVid.kindFilter == PhotoKind::Video && pqVid.positiveText == QStringLiteral("сварка"),
+                "Russian тип:видео filter parsing failed");
+    }
+    {
+        const auto gib1 = runVisualSearch(engine, store, QStringLiteral("type:photo абракадабра987654321"), 10, 0.082f, &err);
+        const auto gib2 = runVisualSearch(engine, store, QStringLiteral("type:photo qwertyuiop123456"), 10, 0.082f, &err);
+        const auto gib3 = runVisualSearch(engine, store, QStringLiteral("type:photo qwertyuiopasdfgh"), 10, 0.082f, &err);
+        const auto gib4 = runVisualSearch(engine, store, QStringLiteral("???"), 10, 0.082f, &err);
+        require(gib1.empty() && gib2.empty() && gib3.empty() && gib4.empty(),
+                "Non-visual gibberish queries must return 0 visual hits");
+    }
+    std::cout << "[14] International screenshot names, Russian type: filters & gibberish visual gate passed\n";
 
     engine.releaseAllSessions();
     std::cout << "ALL KDE VISUAL SEARCH V5 TESTS PASSED!\n";

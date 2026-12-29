@@ -37,25 +37,25 @@ const char *photoKindName(PhotoKind k)
 std::optional<PhotoKind> parsePhotoKindToken(const QString &tok)
 {
     const QString s = tok.trimmed().toLower();
-    if (s == QLatin1String("photo") || s == QLatin1String("photos") || s == QLatin1String("фото")) {
+    if (s == QLatin1String("photo") || s == QLatin1String("photos") || s == QStringLiteral("фото")) {
         return PhotoKind::Photo;
     }
-    if (s == QLatin1String("video") || s == QLatin1String("videos") || s == QLatin1String("видео")
-        || s == QLatin1String("ролик") || s == QLatin1String("клип")) {
+    if (s == QLatin1String("video") || s == QLatin1String("videos") || s == QStringLiteral("видео")
+        || s == QStringLiteral("ролик") || s == QStringLiteral("клип")) {
         return PhotoKind::Video;
     }
     if (s == QLatin1String("infographic") || s == QLatin1String("card") || s == QLatin1String("slide")
-        || s == QLatin1String("schema") || s == QLatin1String("инфографика") || s == QLatin1String("схема")) {
+        || s == QLatin1String("schema") || s == QStringLiteral("инфографика") || s == QStringLiteral("схема")) {
         return PhotoKind::Infographic;
     }
-    if (s == QLatin1String("screenshot") || s == QLatin1String("ui") || s == QLatin1String("скриншот")) {
+    if (s == QLatin1String("screenshot") || s == QLatin1String("ui") || s == QStringLiteral("скриншот")) {
         return PhotoKind::Screenshot;
     }
     if (s == QLatin1String("document") || s == QLatin1String("doc") || s == QLatin1String("scan")
-        || s == QLatin1String("документ") || s == QLatin1String("скан")) {
+        || s == QStringLiteral("документ") || s == QStringLiteral("скан")) {
         return PhotoKind::Document;
     }
-    if (s == QLatin1String("texture") || s == QLatin1String("noise") || s == QLatin1String("текстура")) {
+    if (s == QLatin1String("texture") || s == QLatin1String("noise") || s == QStringLiteral("текстура")) {
         return PhotoKind::TextureNoise;
     }
     return std::nullopt;
@@ -467,18 +467,48 @@ bool SiglipEngine::copyKindAnchors(std::array<Embedding, 5> &out) noexcept
 {
     std::lock_guard<std::mutex> lock(m_anchorMutex);
     if (!m_anchorsReady) {
-        static const std::array<const char *, 5> kAnchorPrompts = {
-            "this is a real life camera photograph of people, buildings, nature, streets, travel, church or objects",
-            "this is a colorful educational infographic card, diagram, chart, poster or presentation slide with blocks and icons",
-            "this is a computer desktop screenshot of a software window, terminal, browser, dialog box or application toolbar",
-            "this is a scanned paper document, receipt, contract, certificate, form or printed black and white text page",
-            "this is a flat seamless 3d texture map, game sprite sheet, warning sticker decal or video thumbnail contact sheet",
-        };
+        // Multi-prompt universal prototypes (averaged & L2-normalized per class) so light-background
+        // diagrams/slides/cards are cleanly separated from real desktop/browser/app UI screenshots.
+        static const std::array<std::vector<const char *>, 5> kAnchorGroups = {{
+            {
+                "a real life photograph taken with a camera of people, nature, street, building or objects",
+                "a candid outdoor or indoor camera photo",
+                "real world photography without text overlays",
+            },
+            {
+                "an educational infographic card, diagram, flowchart, illustrated poster or presentation slide",
+                "a graphic design slide with icons, boxes, arrows and explanatory text on a clean background",
+                "a visual summary card, comic illustration, schematic drawing or video title card",
+            },
+            {
+                "a computer desktop screenshot showing an operating system window, taskbar, browser address bar or terminal",
+                "a screenshot of a software user interface, web page, settings panel, code editor or chat application",
+                "a mobile phone or desktop app UI screen capture with menus and buttons",
+            },
+            {
+                "a scanned paper document, printed contract, official certificate, form, invoice or receipt",
+                "a black and white scanned page of printed text, legal paper or table document",
+            },
+            {
+                "a flat seamless 3d texture map, game sprite sheet or repeating surface pattern",
+                "a video thumbnail contact sheet grid or tiny flat monochrome icon",
+            },
+        }};
 
         for (std::size_t i = 0; i < 5; ++i) {
-            auto emb = encodeText(QString::fromLatin1(kAnchorPrompts[i]));
-            if (!emb.has_value()) return false;
-            m_kindAnchors[i] = *emb;
+            Embedding acc{};
+            int encoded = 0;
+            for (const char *prompt : kAnchorGroups[i]) {
+                auto emb = encodeText(QString::fromLatin1(prompt));
+                if (!emb.has_value()) continue;
+                for (std::size_t d = 0; d < kEmbeddingDim; ++d) {
+                    acc[d] += (*emb)[d];
+                }
+                ++encoded;
+            }
+            if (encoded == 0 || !l2Normalize(acc.data(), kEmbeddingDim, m_kindAnchors[i])) {
+                return false;
+            }
         }
         m_anchorsReady = true;
     }
@@ -486,34 +516,61 @@ bool SiglipEngine::copyKindAnchors(std::array<Embedding, 5> &out) noexcept
     return true;
 }
 
+namespace
+{
+PhotoKind pickKindFromAnchorScores(const std::array<float, 5> &scores) noexcept
+{
+    int bestIdx = 0;
+    float bestScore = -1e9f;
+    for (int i = 0; i < 5; ++i) {
+        if (!std::isfinite(scores[i])) return PhotoKind::Photo;
+        if (scores[i] > bestScore) {
+            bestScore = scores[i];
+            bestIdx = i;
+        }
+    }
+    // Require a clear UI signal for Screenshot when no EXIF/filename/folder metadata marked it:
+    // slides, covers, and infographic cards with framed text boxes otherwise leak into Screenshots.
+    if (bestIdx == 2
+        && (scores[2] < 0.115f || (scores[2] - scores[1]) < 0.035f || (scores[2] - scores[0]) < 0.020f)) {
+        if (scores[1] >= scores[0] && scores[1] >= scores[3]) {
+            bestIdx = 1;
+        } else if (scores[0] >= scores[3]) {
+            bestIdx = 0;
+        } else {
+            bestIdx = 3;
+        }
+    }
+    // Require a clear margin over Infographic for Document so text-heavy infographic cards
+    // do not flood scanned paper document search results.
+    if (bestIdx == 3 && (scores[3] < 0.065f || (scores[3] - scores[1]) < 0.020f)) {
+        bestIdx = (scores[1] >= scores[0]) ? 1 : 0;
+    }
+    // Avoid falsely hiding uncertain/low-contrast real photos as TextureNoise.
+    if (bestIdx == 4) {
+        const float bestOther = std::max({scores[0], scores[1], scores[2], scores[3]});
+        if (bestScore < 0.04f || (bestScore - bestOther) < 0.008f) {
+            bestIdx = static_cast<int>(std::max_element(scores.begin(), scores.begin() + 4) - scores.begin());
+        }
+    }
+    return static_cast<PhotoKind>(bestIdx + 1);
+}
+} // namespace
+
 PhotoKind SiglipEngine::classifyEmbedding(const Embedding &emb) noexcept
 {
     std::array<Embedding, 5> anchors{};
     if (!copyKindAnchors(anchors)) return PhotoKind::Unknown;
 
     std::array<float, 5> scores{};
-    int bestIdx = 0;
-    float bestScore = -1e9f;
     for (int i = 0; i < 5; ++i) {
         float dot = 0.0f;
         for (std::size_t d = 0; d < kEmbeddingDim; ++d) {
             dot += emb[d] * anchors[i][d];
         }
-        if (!std::isfinite(dot)) return PhotoKind::Photo;
         scores[i] = dot;
-        if (dot > bestScore) {
-            bestScore = dot;
-            bestIdx = i;
-        }
     }
-    // Avoid falsely hiding uncertain/low-contrast real photos as TextureNoise.
-    if (bestIdx == 4) {
-        float bestOther = std::max({scores[0], scores[1], scores[2], scores[3]});
-        if (bestScore < 0.04f || (bestScore - bestOther) < 0.008f) {
-            bestIdx = static_cast<int>(std::max_element(scores.begin(), scores.begin() + 4) - scores.begin());
-        }
-    }
-    return static_cast<PhotoKind>(bestIdx + 1);
+    return pickKindFromAnchorScores(scores);
 }
 
 PhotoKind SiglipEngine::classifyQuantized(const QuantizedEmbedding &qemb) noexcept
@@ -522,24 +579,10 @@ PhotoKind SiglipEngine::classifyQuantized(const QuantizedEmbedding &qemb) noexce
     if (!copyKindAnchors(anchors)) return PhotoKind::Unknown;
 
     std::array<float, 5> scores{};
-    int bestIdx = 0;
-    float bestScore = -1e9f;
     for (int i = 0; i < 5; ++i) {
-        const float dot = qemb.dotWithFloat(anchors[i]);
-        if (!std::isfinite(dot)) return PhotoKind::Photo;
-        scores[i] = dot;
-        if (dot > bestScore) {
-            bestScore = dot;
-            bestIdx = i;
-        }
+        scores[i] = qemb.dotWithFloat(anchors[i]);
     }
-    if (bestIdx == 4) {
-        float bestOther = std::max({scores[0], scores[1], scores[2], scores[3]});
-        if (bestScore < 0.04f || (bestScore - bestOther) < 0.008f) {
-            bestIdx = static_cast<int>(std::max_element(scores.begin(), scores.begin() + 4) - scores.begin());
-        }
-    }
-    return static_cast<PhotoKind>(bestIdx + 1);
+    return pickKindFromAnchorScores(scores);
 }
 
 void SiglipEngine::releaseVisionSession() noexcept

@@ -74,6 +74,190 @@ std::size_t kindSlot(PhotoKind k)
     const int iv = static_cast<int>(k);
     return (iv >= 0 && iv < 8) ? static_cast<std::size_t>(iv) : 0;
 }
+
+QString normalizedVideoStem(const QString &path)
+{
+    QString base = QFileInfo(path).completeBaseName().toLower();
+    if (base.endsWith(QLatin1String("-raw")) || base.endsWith(QLatin1String("_raw"))) {
+        base.chop(4);
+    }
+    return base;
+}
+
+class VideoDeduplicator
+{
+public:
+    bool accept(const PhotoMeta &vm)
+    {
+        const std::string pathKey = vm.path.toUtf8().toStdString();
+        if (!m_seenPaths.insert(pathKey).second) {
+            return false;
+        }
+        if (!vm.hash.isEmpty()) {
+            const std::string hashKey = vm.hash.toStdString();
+            if (!m_seenHashes.insert(hashKey).second) {
+                return false;
+            }
+        }
+        const std::string stemKey = normalizedVideoStem(vm.path).toUtf8().toStdString();
+        if (!stemKey.empty()) {
+            auto &durs = m_seenStemDurations[stemKey];
+            for (int prevDur : durs) {
+                if (vm.durationSec <= 0 || prevDur <= 0) {
+                    return false;
+                }
+                const int diff = std::abs(vm.durationSec - prevDur);
+                const int maxDur = std::max(vm.durationSec, prevDur);
+                // Collapse exact/re-encoded copies (<=3s) and trimmed/edited versions of the same
+                // descriptively named clip (same stem & duration within 30%).
+                const bool sameVersion = (diff <= 3) || (stemKey.size() >= 6 && diff * 10 <= maxDur * 3);
+                if (sameVersion) {
+                    return false;
+                }
+            }
+            durs.push_back(vm.durationSec);
+        }
+        return true;
+    }
+
+private:
+    std::unordered_set<std::string> m_seenPaths;
+    std::unordered_set<std::string> m_seenHashes;
+    std::unordered_map<std::string, std::vector<int>> m_seenStemDurations;
+};
+
+bool hasKeyboardMashRun(const QString &lower)
+{
+    if (lower.size() < 5) return false;
+    static const QStringList kRows = {
+        QStringLiteral("qwertyuiop"),
+        QStringLiteral("poiuytrewq"),
+        QStringLiteral("asdfghjkl"),
+        QStringLiteral("lkjhgfdsa"),
+        QStringLiteral("zxcvbnm"),
+        QStringLiteral("mnbvcxz"),
+        QStringLiteral("йцукенгшщзхъ"),
+        QStringLiteral("ъхзщшгнекуцй"),
+        QStringLiteral("фывапролджэ"),
+        QStringLiteral("эждлорпавыф"),
+        QStringLiteral("ячсмитьбю"),
+        QStringLiteral("юбьтимсчя"),
+    };
+    for (qsizetype i = 0; i + 5 <= lower.size(); ++i) {
+        const QStringView sub = QStringView(lower).mid(i, 5);
+        for (const QString &row : kRows) {
+            if (row.contains(sub)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool isLatinOrCyrillicLetter(QChar ch)
+{
+    const ushort u = ch.unicode();
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')
+        || (u >= 0x0400 && u <= 0x04FF);
+}
+
+bool isLatinOrCyrillicVowel(QChar ch)
+{
+    static const QString kVowels = QStringLiteral("aeiouyаеёиоуыэюя");
+    return kVowels.contains(ch.toLower());
+}
+
+// Universal filter for queries that have no visual semantics for SigLIP2 (random keyboard mash,
+// glued alphanumeric IDs/gibberish like "qwertyuiop123456" or "абракадабра987654321", or pure punctuation).
+// Real document/standard codes ("ГОСТ 12.1.004", "СНиП 12-03", "ФЗ-116", "ISO 9001", "3D", "4K", "IMG 2026")
+// remain untouched here AND are always searched via Baloo / filename / video FTS5 speech.
+bool isLikelyNonVisualQuery(const QString &query)
+{
+    const QString trimmed = query.trimmed();
+    if (trimmed.isEmpty()) return true;
+
+    bool hasSemanticChar = false;
+    for (const QChar ch : trimmed) {
+        if (ch.isLetterOrNumber() || ch.category() == QChar::Symbol_Other) {
+            hasSemanticChar = true;
+            break;
+        }
+    }
+    if (!hasSemanticChar) {
+        return true; // Pure punctuation like "???" or "///\\\"
+    }
+
+    // Split on whitespace and standard code separators ('-', '_', '.', '/', ':', ',', etc.)
+    // so legitimate hyphenated/dotted codes ("ФЗ-116", "12.1.004", "COVID-19") stay cleanly separated.
+    QStringList segments;
+    QString cur;
+    for (const QChar ch : trimmed) {
+        if (ch.isLetterOrNumber()) {
+            cur.append(ch);
+        } else if (!cur.isEmpty()) {
+            segments.push_back(cur);
+            cur.clear();
+        }
+    }
+    if (!cur.isEmpty()) segments.push_back(cur);
+
+    for (const QString &seg : segments) {
+        const QString low = seg.toLower();
+        if (hasKeyboardMashRun(low)) {
+            return true;
+        }
+
+        // Check >= 6 identical consecutive characters (e.g., "aaaaaa", "zzzzzz").
+        int runLen = 1;
+        for (qsizetype i = 1; i < low.size(); ++i) {
+            if (low[i] == low[i - 1]) {
+                if (++runLen >= 6) return true;
+            } else {
+                runLen = 1;
+            }
+        }
+
+        int letters = 0;
+        int digits = 0;
+        int latinCyr = 0;
+        int vowels = 0;
+        QString digitSeq;
+        for (const QChar ch : low) {
+            if (ch.isLetter()) {
+                ++letters;
+                if (isLatinOrCyrillicLetter(ch)) {
+                    ++latinCyr;
+                    if (isLatinOrCyrillicVowel(ch)) ++vowels;
+                }
+            } else if (ch.isDigit()) {
+                ++digits;
+                digitSeq.append(ch);
+            }
+        }
+
+        // Glued alphanumeric gibberish/ID inside a single unseparated token (>=3 letters AND >=3 digits),
+        // excluding a single 4-digit calendar year (1900..2099) attached to a word.
+        if (letters >= 3 && digits >= 3) {
+            bool isYearSuffix = false;
+            if (digits == 4 && digitSeq.size() == 4) {
+                const int yr = digitSeq.toInt();
+                if (yr >= 1900 && yr <= 2099) {
+                    isYearSuffix = true;
+                }
+            }
+            if (!isYearSuffix) {
+                return true;
+            }
+        }
+
+        // Long vowelless Latin/Cyrillic consonant mash (e.g. "bcdfghjklm").
+        if (digits == 0 && letters >= 9 && latinCyr == letters && vowels == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
 } // namespace
 
 VectorStore::VectorStore() = default;
@@ -185,6 +369,24 @@ bool VectorStore::open(const fs::path &dbPath, std::string *errorOut)
     tryExecIgnoreError(m_db, "ALTER TABLE photos ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;");
     tryExecIgnoreError(m_db, "ALTER TABLE photos ADD COLUMN status INTEGER NOT NULL DEFAULT 1;");
     tryExecIgnoreError(m_db, "CREATE INDEX IF NOT EXISTS idx_photos_hash ON photos(hash);");
+
+    // Schema/classifier version migration: when kind anchors improve, reset cached kind=0 once so
+    // backfillUnknownKinds() + refineKindsByMetadata() reclassify all existing vectors in <0.5s.
+    {
+        int userVer = 0;
+        sqlite3_stmt *vstmt = nullptr;
+        if (sqlite3_prepare_v2(m_db, "PRAGMA user_version;", -1, &vstmt, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(vstmt) == SQLITE_ROW) {
+                userVer = sqlite3_column_int(vstmt, 0);
+            }
+            sqlite3_finalize(vstmt);
+        }
+        constexpr int kCurrentKindClassifierVersion = 3;
+        if (userVer < kCurrentKindClassifierVersion) {
+            tryExecIgnoreError(m_db, "UPDATE photos SET kind = 0;");
+            tryExecIgnoreError(m_db, "PRAGMA user_version = 3;");
+        }
+    }
 
     const char *upsertSql = R"SQL(
         INSERT INTO photos(path, mtime, size, width, height, model, embedding, hash, kind, status)
@@ -1249,25 +1451,19 @@ std::vector<SearchHit> VectorStore::searchVideoSpeech(const QString &query,
     sqlite3_bind_int(stmt, 2, std::clamp(limit * 4, 20, 400));
 
     std::vector<SearchHit> hits;
-    std::unordered_set<std::string> seenVideos;
-    std::unordered_set<std::string> seenStems;
+    VideoDeduplicator videoDedup;
     while (sqlite3_step(stmt) == SQLITE_ROW && static_cast<int>(hits.size()) < limit) {
         const auto *pathTxt = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
         if (!pathTxt) continue;
         const std::string key(pathTxt);
-        if (!seenVideos.insert(key).second) continue;
 
         auto vit = m_videoPathToIdx.find(key);
         if (vit == m_videoPathToIdx.end()) continue;
         const PhotoMeta &vm = m_videos[vit->second];
         if (!normFolder.isEmpty() && !vm.path.startsWith(normFolder)) continue;
 
-        // Collapse duplicate copies of the same video (`foo.mp4` vs `foo-raw.mp4` or same basename in sibling folders).
-        QString base = QFileInfo(vm.path).completeBaseName().toLower();
-        if (base.endsWith(QLatin1String("-raw")) || base.endsWith(QLatin1String("_raw"))) {
-            base.chop(4);
-        }
-        if (!seenStems.insert(base.toUtf8().toStdString()).second) continue;
+        // Collapse duplicate copies of the same video (same hash or same stem + close duration).
+        if (!videoDedup.accept(vm)) continue;
 
         const int tsSec = std::max(0, sqlite3_column_int(stmt, 1));
         QString snippet;
@@ -1314,10 +1510,45 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
         std::size_t idx;
         bool isVideo;
         int timestampSec;
+        bool preBoosted = false;
     };
 
     const bool searchPhotos = !opts.kindFilter.has_value() || (*opts.kindFilter != PhotoKind::Video);
     const bool searchVideos = !opts.kindFilter.has_value() || (*opts.kindFilter == PhotoKind::Video);
+
+    // Calibrated category floors & adaptive gaps for normal semantic searches (floor in [0.075, 0.35)).
+    // Explicit low-floor unit tests (<0.075) and high-floor image-similarity searches (>=0.35) keep caller values.
+    const bool calibrate = (opts.floorScore >= 0.075f && opts.floorScore < 0.35f);
+    float photoFloor = opts.floorScore;
+    float videoFloor = opts.floorScore;
+    float effectiveGap = opts.adaptiveGap;
+    if (calibrate) {
+        if (!opts.kindFilter.has_value()) {
+            photoFloor = std::max(photoFloor, 0.095f);
+            videoFloor = std::max(videoFloor, 0.115f);
+        } else {
+            switch (*opts.kindFilter) {
+            case PhotoKind::Photo:
+                photoFloor = std::max(photoFloor, 0.098f);
+                effectiveGap = std::min(effectiveGap, 0.022f);
+                break;
+            case PhotoKind::Screenshot:
+                photoFloor = std::max(photoFloor, 0.095f);
+                effectiveGap = std::min(effectiveGap, 0.024f);
+                break;
+            case PhotoKind::Document:
+                photoFloor = std::max(photoFloor, 0.098f);
+                effectiveGap = std::min(effectiveGap, 0.020f);
+                break;
+            case PhotoKind::Video:
+                videoFloor = std::max(videoFloor, 0.115f);
+                effectiveGap = std::min(effectiveGap, 0.020f);
+                break;
+            default:
+                break;
+            }
+        }
+    }
 
     std::vector<ScoredCand> scored;
     float topSemScore = -1e9f;
@@ -1330,7 +1561,11 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
         const bool hasKind = opts.kindFilter.has_value();
         const uint8_t targetKind = hasKind ? static_cast<uint8_t>(kindSlot(*opts.kindFilter)) : 0;
         const uint8_t noiseKind = static_cast<uint8_t>(PhotoKind::TextureNoise);
+        const bool trackDocDist = calibrate && hasKind && (*opts.kindFilter == PhotoKind::Document);
 
+        std::vector<float> docDistScores;
+        std::vector<ScoredCand> photoCands;
+        const float preLexFloor = lexTerms.isEmpty() ? photoFloor : (photoFloor - 0.015f);
         for (std::size_t i = 0; i < n; ++i) {
             const uint8_t k = m_kinds[i];
             if (hasKind) {
@@ -1342,9 +1577,37 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             if (hasFolder && !m_meta[i].path.startsWith(normFolder)) continue;
 
             const float semScore = m_vectors[i].dotWith(qQuery);
-            if (semScore > topSemScore) topSemScore = semScore;
-            if (semScore >= opts.floorScore) {
-                scored.push_back(ScoredCand{semScore, i, false, -1});
+            if (trackDocDist) docDistScores.push_back(semScore);
+            if (semScore >= photoFloor) {
+                photoCands.push_back(ScoredCand{semScore, i, false, -1, false});
+            } else if (semScore >= preLexFloor) {
+                // Allow strong filename/path lexical match (+0.015) to rescue near-threshold visual hits
+                // without applying the lexical boost twice later.
+                for (const QString &lt : lexTerms) {
+                    if (m_meta[i].path.contains(lt, Qt::CaseInsensitive)) {
+                        photoCands.push_back(ScoredCand{semScore + 0.015f, i, false, -1, true});
+                        break;
+                    }
+                }
+            }
+        }
+
+        // For scanned-document image search, require a real peak above the collection median
+        // so generic text-bearing queries ("mars codex") don't flood results with every scanned page.
+        float docMinFloor = photoFloor;
+        if (trackDocDist && docDistScores.size() >= 15) {
+            const std::size_t midIdx = docDistScores.size() / 2;
+            std::nth_element(docDistScores.begin(),
+                             docDistScores.begin() + static_cast<std::ptrdiff_t>(midIdx),
+                             docDistScores.end());
+            const float median = docDistScores[midIdx];
+            docMinFloor = std::max(docMinFloor, std::min(0.145f, median + 0.025f));
+        }
+
+        for (const ScoredCand &c : photoCands) {
+            if (c.score >= docMinFloor) {
+                if (c.score > topSemScore) topSemScore = c.score;
+                scored.push_back(c);
             }
         }
     }
@@ -1376,11 +1639,33 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
             }
         }
 
+        // Robust lower-quartile (p25) query-bias baseline calibration for Video search:
+        // unaffected even when 30%+ of the library matches the query, while cutting off flat high-bias
+        // out-of-distribution queries (e.g. abstract phrases whose p25 background is elevated).
+        float effVideoFloor = videoFloor;
+        if (calibrate && opts.kindFilter.has_value() && *opts.kindFilter == PhotoKind::Video) {
+            std::vector<float> validScores;
+            validScores.reserve(nv);
+            for (std::size_t v = 0; v < nv; ++v) {
+                if (allowed[v] && bestScore[v] > -1e8f) {
+                    validScores.push_back(bestScore[v]);
+                }
+            }
+            if (validScores.size() >= 40) {
+                const std::size_t p25Idx = validScores.size() / 4;
+                std::nth_element(validScores.begin(),
+                                 validScores.begin() + static_cast<std::ptrdiff_t>(p25Idx),
+                                 validScores.end());
+                const float p25 = validScores[p25Idx];
+                effVideoFloor = std::max(effVideoFloor, p25 + 0.054f);
+            }
+        }
+
         for (std::size_t v = 0; v < nv; ++v) {
             if (!allowed[v]) continue;
             const float semScore = bestScore[v];
-            if (semScore > topSemScore) topSemScore = semScore;
-            if (semScore >= opts.floorScore) {
+            if (semScore >= effVideoFloor) {
+                if (semScore > topSemScore) topSemScore = semScore;
                 scored.push_back(ScoredCand{semScore, v, true, bestTs[v]});
             }
         }
@@ -1388,9 +1673,9 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
 
     if (scored.empty()) return {};
 
-    // Tight adaptive cutoff: combines absolute floor + gap from top semantic hit so weak tails
+    // Tight adaptive cutoff: combines per-type floor + gap from top semantic hit so weak tails
     // (e.g. non-river images under "река") are cleanly cut off while strong multi-match queries ("храм") keep all hits!
-    const float adaptiveFloor = std::max(opts.floorScore, topSemScore - opts.adaptiveGap);
+    const float adaptiveFloor = topSemScore - effectiveGap;
     std::vector<ScoredCand> filtered;
     filtered.reserve(scored.size());
     for (const ScoredCand &c : scored) {
@@ -1400,7 +1685,7 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
         if (!opts.kindFilter.has_value() && !c.isVideo && m_kinds[c.idx] == static_cast<uint8_t>(PhotoKind::Photo)) {
             finalScore += 0.006f;
         }
-        if (!lexTerms.isEmpty()) {
+        if (!lexTerms.isEmpty() && !c.preBoosted) {
             // Zero-allocation case-insensitive substring check (replaces path.toLower()!).
             for (const QString &lt : lexTerms) {
                 if (meta.path.contains(lt, Qt::CaseInsensitive)) {
@@ -1409,7 +1694,7 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
                 }
             }
         }
-        filtered.push_back(ScoredCand{finalScore, c.idx, c.isVideo, c.timestampSec});
+        filtered.push_back(ScoredCand{finalScore, c.idx, c.isVideo, c.timestampSec, c.preBoosted});
     }
 
     const std::size_t limitSz = static_cast<std::size_t>(std::clamp(opts.limit, 1, 500));
@@ -1423,10 +1708,15 @@ std::vector<SearchHit> VectorStore::searchQuantized(const QuantizedEmbedding &qQ
     hits.reserve(limitSz);
     std::vector<std::size_t> keptPhotoIndices;
     keptPhotoIndices.reserve(limitSz);
+    VideoDeduplicator videoDedup;
 
     for (std::size_t i = 0; i < wantSort && hits.size() < limitSz; ++i) {
         const ScoredCand &c = filtered[i];
-        if (!c.isVideo && opts.collapseNearDuplicates) {
+        if (c.isVideo) {
+            if (opts.collapseNearDuplicates && !videoDedup.accept(m_videos[c.idx])) {
+                continue;
+            }
+        } else if (opts.collapseNearDuplicates) {
             bool isDup = false;
             for (std::size_t prevIdx : keptPhotoIndices) {
                 if (m_vectors[c.idx].dotWith(m_vectors[prevIdx]) >= 0.985f) {
@@ -1531,10 +1821,10 @@ ParsedVisualQuery parseVisualQuery(const QString &rawQuery)
 
     for (const QString &tok : tokens) {
         const QString lower = tok.toLower();
-        if (lower.startsWith(QLatin1String("type:")) || lower.startsWith(QLatin1String("тип:"))) {
+        if (lower.startsWith(QLatin1String("type:")) || lower.startsWith(QStringLiteral("тип:"))) {
             const auto colon = tok.indexOf(QLatin1Char(':'));
             const QString val = tok.mid(colon + 1).trimmed().toLower();
-            if (val == QLatin1String("all") || val == QLatin1String("все")) {
+            if (val == QLatin1String("all") || val == QStringLiteral("все")) {
                 pq.includeNoise = true;
                 pq.kindFilter.reset();
             } else if (auto k = parsePhotoKindToken(val)) {
@@ -1583,69 +1873,78 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
         return {};
     }
 
-    std::string err;
-    // SigLIP2 was trained with descriptive photo captions; wrapping short bare nouns with "a photo of ..."
-    // in Photos and Videos modes measurably boosts real imagery over text-heavy title slides.
-    QString encodeQuery = pq.positiveText;
-    if (pq.kindFilter.has_value()
-        && (*pq.kindFilter == PhotoKind::Photo || *pq.kindFilter == PhotoKind::Video)) {
-        const QString low = encodeQuery.toLower();
-        if (!low.startsWith(QLatin1String("a photo of ")) && !low.startsWith(QLatin1String("photo of "))
-            && !low.startsWith(QLatin1String("фото "))) {
-            encodeQuery = QStringLiteral("a photo of ") + encodeQuery;
-        }
-    }
-    auto qEmb = engine.encodeText(encodeQuery, &err);
-    if (!qEmb.has_value()) {
-        if (errorOut) *errorOut = err;
-        return {};
-    }
-
-    if (!pq.negativeText.isEmpty()) {
-        if (const auto negEmb = engine.encodeText(pq.negativeText, &err)) {
-            double normSq = 0.0;
-            for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
-                (*qEmb)[i] -= 0.65f * (*negEmb)[i];
-                normSq += static_cast<double>((*qEmb)[i]) * (*qEmb)[i];
-            }
-            const double norm = std::sqrt(normSq);
-            if (norm > 1e-6) {
-                const float inv = static_cast<float>(1.0 / norm);
-                for (float &v : *qEmb) v *= inv;
+    std::vector<SearchHit> visualHits;
+    if (!isLikelyNonVisualQuery(pq.positiveText)) {
+        std::string err;
+        // SigLIP2 was trained with descriptive photo captions; wrapping short bare nouns with "a photo of ..."
+        // in Photos and Videos modes measurably boosts real imagery over text-heavy title slides.
+        QString encodeQuery = pq.positiveText;
+        if (pq.kindFilter.has_value()
+            && (*pq.kindFilter == PhotoKind::Photo || *pq.kindFilter == PhotoKind::Video)) {
+            const QString low = encodeQuery.toLower();
+            if (!low.startsWith(QLatin1String("a photo of ")) && !low.startsWith(QLatin1String("photo of "))
+                && !low.startsWith(QStringLiteral("фото "))) {
+                encodeQuery = QStringLiteral("a photo of ") + encodeQuery;
             }
         }
-    }
+        auto qEmb = engine.encodeText(encodeQuery, &err);
+        if (!qEmb.has_value()) {
+            if (errorOut) *errorOut = err;
+            return {};
+        }
 
-    SearchOptions opts;
-    opts.limit = clampedLimit;
-    opts.floorScore = floorScore;
-    opts.adaptiveGap = 0.024f;
-    opts.kindFilter = pq.kindFilter;
-    opts.includeNoise = pq.includeNoise;
-    opts.lexicalTerms = pq.lexicalTerms;
-    opts.folderPrefix = folderPrefix;
-    auto visualHits = store.search(*qEmb, opts);
+        if (!pq.negativeText.isEmpty()) {
+            if (const auto negEmb = engine.encodeText(pq.negativeText, &err)) {
+                double normSq = 0.0;
+                for (std::size_t i = 0; i < kEmbeddingDim; ++i) {
+                    (*qEmb)[i] -= 0.65f * (*negEmb)[i];
+                    normSq += static_cast<double>((*qEmb)[i]) * (*qEmb)[i];
+                }
+                const double norm = std::sqrt(normSq);
+                if (norm > 1e-6) {
+                    const float inv = static_cast<float>(1.0 / norm);
+                    for (float &v : *qEmb) v *= inv;
+                }
+            }
+        }
+
+        SearchOptions opts;
+        opts.limit = clampedLimit;
+        opts.floorScore = floorScore;
+        opts.adaptiveGap = 0.024f;
+        opts.kindFilter = pq.kindFilter;
+        opts.includeNoise = pq.includeNoise;
+        opts.lexicalTerms = pq.lexicalTerms;
+        opts.folderPrefix = folderPrefix;
+        visualHits = store.search(*qEmb, opts);
+    }
 
     // Hybrid Video Search: fuse TinyASR spoken-word FTS5 matches (exact timestamp + quote!)
     // with SigLIP2 visual keyframe matches whenever searching Videos or All!
     if (!pq.kindFilter.has_value() || *pq.kindFilter == PhotoKind::Video) {
         auto speechHits = store.searchVideoSpeech(pq.positiveText, folderPrefix, clampedLimit);
         if (!speechHits.empty()) {
-            std::unordered_set<std::string> seen;
-            seen.reserve(speechHits.size() + visualHits.size());
+            std::unordered_set<std::string> seenPhotoPaths;
+            VideoDeduplicator videoDedup;
             std::vector<SearchHit> merged;
             merged.reserve(std::min<std::size_t>(static_cast<std::size_t>(clampedLimit),
                                                  speechHits.size() + visualHits.size()));
             for (auto &sh : speechHits) {
                 if (static_cast<int>(merged.size()) >= clampedLimit) break;
-                if (seen.insert(sh.meta.path.toUtf8().toStdString()).second) {
+                if (videoDedup.accept(sh.meta)) {
                     merged.push_back(std::move(sh));
                 }
             }
             for (auto &vh : visualHits) {
                 if (static_cast<int>(merged.size()) >= clampedLimit) break;
-                if (seen.insert(vh.meta.path.toUtf8().toStdString()).second) {
-                    merged.push_back(std::move(vh));
+                if (vh.meta.kind == PhotoKind::Video) {
+                    if (videoDedup.accept(vh.meta)) {
+                        merged.push_back(std::move(vh));
+                    }
+                } else {
+                    if (seenPhotoPaths.insert(vh.meta.path.toUtf8().toStdString()).second) {
+                        merged.push_back(std::move(vh));
+                    }
                 }
             }
             return merged;
