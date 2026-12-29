@@ -1575,9 +1575,10 @@ std::vector<SearchHit> runVisualSearch(SiglipEngine &engine,
 
     std::string err;
     // SigLIP2 was trained with descriptive photo captions; wrapping short bare nouns with "a photo of ..."
-    // in Photos mode measurably boosts real photographs over text-heavy thumbnails (e.g. "река", "дорога").
+    // in Photos and Videos modes measurably boosts real imagery over text-heavy title slides.
     QString encodeQuery = pq.positiveText;
-    if (pq.kindFilter.has_value() && *pq.kindFilter == PhotoKind::Photo) {
+    if (pq.kindFilter.has_value()
+        && (*pq.kindFilter == PhotoKind::Photo || *pq.kindFilter == PhotoKind::Video)) {
         const QString low = encodeQuery.toLower();
         if (!low.startsWith(QLatin1String("a photo of ")) && !low.startsWith(QLatin1String("photo of "))
             && !low.startsWith(QLatin1String("фото "))) {

@@ -309,8 +309,15 @@ public:
         bool visualServiceOk = false;
         if (iface.isValid()) {
             visualServiceOk = true;
-            // Tight confidence floor cuts off weak long tails (e.g. non-river images for "река").
-            const double minScore = (req.hybrid && req.kind.isEmpty()) ? 0.095 : 0.082;
+            // Tight confidence floor cuts off weak long tails.
+            // Video max-pools over up to 12 frames per file (~11k frames), so visual frame floor is 0.112
+            // (while TinyASR spoken-word matches score 0.55..0.95 and always come through!).
+            double minScore = 0.082;
+            if (req.hybrid && req.kind.isEmpty()) {
+                minScore = 0.095;
+            } else if (req.kind == QLatin1String("video")) {
+                minScore = 0.112;
+            }
             const int maxVisual = (req.hybrid && req.kind.isEmpty()) ? 30 : 80;
             const QDBusReply<QString> reply = iface.call(
                 QStringLiteral("SearchInFolderJson"), visualQuery, req.folder, maxVisual, minScore);

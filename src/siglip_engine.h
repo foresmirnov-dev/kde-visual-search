@@ -58,7 +58,7 @@ struct QuantizedEmbedding {
 
 struct SiglipConfig {
     std::string backendPreference = "auto";
-    KdeInference::DeviceKind devicePreference = KdeInference::DeviceKind::Gpu;
+    KdeInference::DeviceKind devicePreference = KdeInference::DeviceKind::Auto;
     bool preferFloat32 = true;
 };
 
