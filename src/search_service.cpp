@@ -550,7 +550,8 @@ void SearchService::indexingLoop(ScanSettings settings)
                 workerProc->waitForBytesWritten(3000);
 
                 QByteArray respLine;
-                const QDateTime deadline = QDateTime::currentDateTimeUtc().addMSecs(25'000);
+                const int imgTimeoutMs = (processedInCurrentWorker == 0) ? 60'000 : 25'000;
+                const QDateTime deadline = QDateTime::currentDateTimeUtc().addMSecs(imgTimeoutMs);
                 bool gotLine = false;
                 while (!m_stop.load() && !isPaused() && QDateTime::currentDateTimeUtc() < deadline) {
                     if (workerProc->canReadLine()) {
